@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use windows::core::{HSTRING, HRESULT};
 use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_CANCELLED, ERROR_NOT_FOUND, HWND};
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
+    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
 };
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use crate::asr::SR;
 use crate::i18n::tr;
-use crate::track::{To16k, TrackWriter};
+use crate::track::{Mixer, To16k, TrackWriter};
 
 fn com_mta() {
     // 已经初始化过（哪怕是别的套间）也没关系：WASAPI、Media Foundation 两种套间都能用
@@ -66,7 +66,7 @@ enum Sample {
     I32,
 }
 
-/// 打开的一路录音（默认的麦克风，或默认的播放设备的回环）
+/// 打开的一路录音：一个麦克风，或一个播放设备的回环
 struct Stream {
     client: IAudioClient,
     capture: IAudioCaptureClient,
@@ -85,12 +85,7 @@ fn device_error(loopback: bool, e: &windows::core::Error) -> String {
         .into();
     }
     if code == HRESULT::from_win32(ERROR_NOT_FOUND.0) {
-        return if loopback {
-            tr("没找到播放设备（扬声器或耳机），录不了系统声音", "No playback device (speakers or headphones) found, so system audio can't be recorded")
-        } else {
-            tr("没找到麦克风", "No microphone found")
-        }
-        .into();
+        return no_device(loopback);
     }
     if loopback {
         tr(&format!("打开系统声音失败：{e}"), &format!("Couldn't capture system audio: {e}")).into()
@@ -99,13 +94,47 @@ fn device_error(loopback: bool, e: &windows::core::Error) -> String {
     }
 }
 
+fn no_device(loopback: bool) -> String {
+    if loopback {
+        tr("没找到播放设备（扬声器或耳机），录不了系统声音", "No playback device (speakers or headphones) found, so system audio can't be recorded")
+    } else {
+        tr("没找到麦克风", "No microphone found")
+    }
+    .into()
+}
+
+/// 要录的设备和它们的 ID。
+///
+/// 麦克风：默认的录音设备。系统声音：**所有**在用的播放设备。只录默认播放设备时，下面这些情况都只录到静音：
+/// 会议软件里选了别的扬声器或耳机；耳机被设成默认的「通信设备」，会议软件用的是它；
+/// 蓝牙耳机一开麦，Windows 把声音切到耳机的「免提」（Hands-Free）设备，那是另一个播放设备。
+/// 没在放声音的设备回环录音不给数据，一起录也不会多出东西。
+fn endpoints(loopback: bool) -> Result<Vec<(String, IMMDevice)>, String> {
+    let err = |e: windows::core::Error| device_error(loopback, &e);
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(err)?;
+        let devices: Vec<IMMDevice> = if loopback {
+            let all = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).map_err(err)?;
+            (0..all.GetCount().map_err(err)?).filter_map(|i| all.Item(i).ok()).collect()
+        } else {
+            vec![enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).map_err(err)?]
+        };
+        Ok(devices
+            .into_iter()
+            .filter_map(|d| {
+                let raw = d.GetId().ok()?;
+                let id = raw.to_string().ok();
+                CoTaskMemFree(Some(raw.0 as *const _));
+                Some((id?, d))
+            })
+            .collect())
+    }
+}
+
 impl Stream {
-    fn open(loopback: bool) -> Result<Self, String> {
+    fn open(device: &IMMDevice, loopback: bool) -> Result<Self, String> {
         let err = |e: windows::core::Error| device_error(loopback, &e);
         unsafe {
-            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(err)?;
-            let flow: EDataFlow = if loopback { eRender } else { eCapture };
-            let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole).map_err(err)?;
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(err)?;
             let format = client.GetMixFormat().map_err(err)?;
             let parsed = parse_format(format);
@@ -123,30 +152,25 @@ impl Stream {
         }
     }
 
-    /// 把设备里攒着的声音都取出来交给 `sink(采集时间, 16 kHz 单声道样本)`；返回取到了没有
-    fn read(&mut self, sink: &mut Sink) -> Result<bool, ReadError> {
-        let mut got = false;
+    /// 把设备里攒着的声音都取出来交给 `sink(采集时间, 16 kHz 单声道样本)`
+    fn read(&mut self, sink: &mut dyn FnMut(Option<u64>, &[f32])) -> windows::core::Result<()> {
         unsafe {
             loop {
-                let n = self.capture.GetNextPacketSize().map_err(ReadError::Device)?;
+                let n = self.capture.GetNextPacketSize()?;
                 if n == 0 {
-                    return Ok(got);
+                    return Ok(());
                 }
                 let mut data: *mut u8 = std::ptr::null_mut();
                 let (mut frames, mut flags, mut qpc) = (0u32, 0u32, 0u64);
-                self.capture
-                    .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))
-                    .map_err(ReadError::Device)?;
+                self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
                 let count = frames as usize * self.channels;
                 let interleaved: Vec<f32> = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                     vec![0.0; count]
                 } else {
                     to_f32(data, count, self.sample)
                 };
-                self.capture.ReleaseBuffer(frames).map_err(ReadError::Device)?;
-                let mono = self.convert.push(&interleaved);
-                got = true;
-                sink((qpc != 0).then_some(qpc), &mono).map_err(ReadError::Write)?;
+                self.capture.ReleaseBuffer(frames)?;
+                sink((qpc != 0).then_some(qpc), &self.convert.push(&interleaved));
             }
         }
     }
@@ -158,16 +182,6 @@ impl Drop for Stream {
             let _ = self.client.Stop();
         }
     }
-}
-
-/// 收声音的回调：采集时间（100 纳秒）、16 kHz 单声道样本
-type Sink<'a> = dyn FnMut(Option<u64>, &[f32]) -> std::io::Result<()> + 'a;
-
-enum ReadError {
-    /// 设备没了（拔了耳机、换了默认设备）：重新打开默认设备接着录
-    Device(windows::core::Error),
-    /// 写文件失败：录不下去了
-    Write(std::io::Error),
 }
 
 /// 设备的声音格式：采样率、声道数、样本类型
@@ -199,6 +213,50 @@ unsafe fn to_f32(data: *const u8, count: usize, sample: Sample) -> Vec<f32> {
             .map(|b| i32::from_le_bytes([0, b[0], b[1], b[2]]) as f32 / 2147483648.0)
             .collect(),
     }
+}
+
+/// 一条音轨正在录的设备，按设备 ID 区分
+struct Sources {
+    loopback: bool,
+    streams: Vec<(String, Stream)>,
+}
+
+impl Sources {
+    /// 跟上设备的变化：新出现的（插上耳机、换了默认麦克风）打开，没了的关掉。
+    /// 一个设备都打不开时返回错误，已经在录的照常录
+    fn rescan(&mut self, mixer: &mut Mixer) -> Result<(), String> {
+        let devices = endpoints(self.loopback)?;
+        self.streams.retain(|(id, _)| {
+            let keep = devices.iter().any(|(d, _)| d == id);
+            if !keep {
+                mixer.forget(id);
+            }
+            keep
+        });
+        let mut first_error = None;
+        for (id, device) in devices {
+            if self.streams.iter().any(|(s, _)| *s == id) {
+                continue;
+            }
+            match Stream::open(&device, self.loopback) {
+                Ok(s) => self.streams.push((id, s)),
+                // 有的设备不让回环（被别的程序独占、驱动不支持），跳过它录别的
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if self.streams.is_empty() {
+            return Err(first_error.unwrap_or_else(|| no_device(self.loopback)));
+        }
+        Ok(())
+    }
+}
+
+/// 收声音的回调：采集时间（100 纳秒）、16 kHz 单声道样本
+fn add_to<'a>(mixer: &'a mut Mixer, id: &str, t0: u64) -> impl FnMut(Option<u64>, &[f32]) + 'a {
+    let id = id.to_string();
+    move |at, x| mixer.add(&id, at.map(|t| frames_since(t0, t)), x)
 }
 
 /// 正在进行的录音：每路一个线程，写 `<dir>/system.wav`、`<dir>/mic.wav`
@@ -259,6 +317,9 @@ impl Drop for Capture {
     }
 }
 
+/// 隔多久看一次设备有没有变化
+const RESCAN: Duration = Duration::from_secs(2);
+
 fn record_track(
     loopback: bool,
     path: &Path,
@@ -268,68 +329,64 @@ fn record_track(
     ready: mpsc::Sender<Result<(), String>>,
 ) {
     com_mta();
-    let opened = Stream::open(loopback).and_then(|s| {
-        let track = TrackWriter::create(path).map_err(|e| e.to_string())?;
-        Ok((s, track))
-    });
-    let (stream, mut track) = match opened {
-        Ok(x) => x,
+    let mut mixer = match TrackWriter::create(path) {
+        Ok(t) => Mixer::new(t),
         Err(e) => {
-            let _ = ready.send(Err(e));
+            let _ = ready.send(Err(e.to_string()));
             return;
         }
     };
+    let mut sources = Sources { loopback, streams: Vec::new() };
+    if let Err(e) = sources.rescan(&mut mixer) {
+        let _ = ready.send(Err(e));
+        return;
+    }
     let _ = ready.send(Ok(()));
     let write_failed = |e: std::io::Error| {
         *error.lock().unwrap() =
             Some(tr(&format!("写录音文件失败：{e}"), &format!("Couldn't write the recording: {e}")).into());
     };
-    let mut stream = Some(stream);
-    let mut retry_at = Instant::now();
-    let put = |track: &mut TrackWriter, at: Option<u64>, x: &[f32]| track.put(at.map(|t| frames_since(t0, t)), x);
+    let mut rescan_at = Instant::now() + RESCAN;
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(10));
-        let got = match stream.as_mut() {
-            Some(s) => match s.read(&mut |at, x| put(&mut track, at, x)) {
-                Ok(got) => got,
-                Err(ReadError::Write(e)) => {
-                    write_failed(e);
-                    return;
-                }
-                Err(ReadError::Device(e)) => {
-                    eprintln!("录音设备断开，稍后重新打开：{e}");
-                    stream = None;
-                    retry_at = Instant::now() + Duration::from_millis(500);
-                    false
-                }
-            },
-            None => {
-                if Instant::now() >= retry_at {
-                    match Stream::open(loopback) {
-                        Ok(s) => stream = Some(s),
-                        Err(_) => retry_at = Instant::now() + Duration::from_secs(1),
-                    }
-                }
-                false
+        let mut lost = false;
+        sources.streams.retain_mut(|(id, s)| {
+            let res = {
+                let mut sink = add_to(&mut mixer, id, t0);
+                s.read(&mut sink)
+            };
+            if let Err(e) = res {
+                // 设备没了（拔了耳机、换了默认设备）：关掉它，马上重新看一遍设备
+                eprintln!("录音设备断开：{e}");
+                mixer.forget(id);
+                lost = true;
+                return false;
             }
-        };
-        // 没声音在放时回环录音不给数据：落后现在 0.2 秒以上就先补上静音，边录边转不会卡住。
-        // 留 0.2 秒余量，晚到的那一包还能按自己的采集时间放回原位
-        let behind = frames_since(t0, now_hns()).saturating_sub(SR as u64 / 5);
-        let res = if !got && track.frames() < behind { track.pad_to(behind) } else { Ok(()) };
-        if let Err(e) = res.and_then(|()| track.flush()) {
+            true
+        });
+        if lost {
+            rescan_at = Instant::now() + Duration::from_millis(500);
+        }
+        if Instant::now() >= rescan_at {
+            // 一个设备都没有时（耳机全拔了）接着补静音，过一会儿再找
+            let _ = sources.rescan(&mut mixer);
+            rescan_at = Instant::now() + RESCAN;
+        }
+        // 没声音在放时回环录音不给数据：写到落后现在 0.2 秒为止，没数据的地方是静音，边录边转不会卡住。
+        // 留 0.2 秒余量，晚到的那一包还能按自己的采集时间放回原位、和其他设备的声音叠在一起
+        let upto = frames_since(t0, now_hns()).saturating_sub(SR as u64 / 5);
+        if let Err(e) = mixer.flush_to(upto) {
             write_failed(e);
             return;
         }
     }
-    if let Some(mut s) = stream.take() {
-        let _ = s.read(&mut |at, x| put(&mut track, at, x));
+    for (id, s) in sources.streams.iter_mut() {
+        let _ = s.read(&mut add_to(&mut mixer, id, t0));
         let tail = s.convert.finish();
-        let _ = track.put(None, &tail);
+        mixer.add(id, None, &tail);
     }
     // 两条音轨都补到按停止的那一刻，一样长
-    let end = frames_since(t0, now_hns());
-    if let Err(e) = track.pad_to(end).and_then(|()| track.finish()) {
+    if let Err(e) = mixer.finish(frames_since(t0, now_hns())) {
         write_failed(e);
     }
 }

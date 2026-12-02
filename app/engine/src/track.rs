@@ -78,6 +78,77 @@ impl TrackWriter {
     }
 }
 
+/// 把几路声音按采集时间叠成一条音轨，比如所有播放设备的回环叠成「系统声音」。
+///
+/// 每路声音有自己的位置：带了采集时间、又比自己的位置晚 [`GAP_FRAMES`] 以上就跳过去（中间那段没声音），
+/// 否则当成抖动接着写，和 [`TrackWriter::put`] 一样。还没写进文件的部分攒在内存里，
+/// 各路的声音加在一起；[`Mixer::flush_to`] 把到某一帧为止的写进文件，没声音的地方是静音。
+/// 已经写进文件的位置再来声音（晚到太久）就丢掉。
+pub struct Mixer {
+    track: TrackWriter,
+    /// `pending[0]` 对应的帧，也就是已经写进文件的帧数
+    base: u64,
+    pending: std::collections::VecDeque<f32>,
+    cursors: std::collections::HashMap<String, u64>,
+}
+
+impl Mixer {
+    pub fn new(track: TrackWriter) -> Self {
+        let base = track.frames();
+        Self { track, base, pending: Default::default(), cursors: Default::default() }
+    }
+
+    /// 来自 `source` 的一段声音。`at` 是开头对应的帧位置（从开始录音算），不知道时传 None 接着这一路上次的位置写
+    pub fn add(&mut self, source: &str, at: Option<u64>, samples: &[f32]) {
+        let base = self.base;
+        let cursor = self.cursors.entry(source.to_string()).or_insert(at.unwrap_or(base));
+        if let Some(at) = at {
+            if at > *cursor + GAP_FRAMES {
+                *cursor = at;
+            }
+        }
+        let start = *cursor;
+        *cursor += samples.len() as u64;
+        let skip = base.saturating_sub(start) as usize;
+        if skip >= samples.len() {
+            return;
+        }
+        let offset = (start + skip as u64 - base) as usize;
+        let end = offset + samples.len() - skip;
+        if self.pending.len() < end {
+            self.pending.resize(end, 0.0);
+        }
+        for (slot, s) in self.pending.range_mut(offset..end).zip(&samples[skip..]) {
+            *slot += s;
+        }
+    }
+
+    /// 这一路没了（设备拔掉了）：之后同名的来源从头算位置
+    pub fn forget(&mut self, source: &str) {
+        self.cursors.remove(source);
+    }
+
+    /// 把第 `frame` 帧之前的都写进文件，没有声音的地方写静音
+    pub fn flush_to(&mut self, frame: u64) -> std::io::Result<()> {
+        if frame <= self.base {
+            return Ok(());
+        }
+        let n = ((frame - self.base) as usize).min(self.pending.len());
+        let chunk: Vec<f32> = self.pending.drain(..n).collect();
+        self.track.put(None, &chunk)?;
+        self.track.pad_to(frame)?;
+        self.base = frame;
+        self.track.flush()
+    }
+
+    /// 录完：至少写到第 `end` 帧（各路已经给了的声音也都写进去），回填文件头
+    pub fn finish(mut self, end: u64) -> std::io::Result<()> {
+        let last = self.base + self.pending.len() as u64;
+        self.flush_to(end.max(last))?;
+        self.track.finish()
+    }
+}
+
 fn header(data: u32) -> Vec<u8> {
     let mut v = Vec::with_capacity(HEADER_LEN as usize);
     v.extend(b"RIFF");
@@ -162,6 +233,47 @@ mod tests {
         assert_eq!(x.len(), 40000);
         assert!(x[3199] > 0.4 && x[3200].abs() < 1e-6 && x[35199].abs() < 1e-6 && x[35200] > 0.4);
         assert!(x[39999].abs() < 1e-6);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn mixer_sums_sources_by_capture_time() {
+        let path = temp("mix");
+        let mut m = Mixer::new(TrackWriter::create(&path).unwrap());
+        // 扬声器一直在放，耳机（会议软件选的另一个设备）从 0.5 秒开始放
+        m.add("speakers", Some(0), &[0.25; 16000]);
+        m.add("headset", Some(8000), &[0.5; 8000]);
+        // 写进去的部分再来声音（晚到太久）丢掉，没写的部分照常叠加
+        m.flush_to(4000).unwrap();
+        m.add("late", Some(0), &[0.125; 6000]);
+        // 一路没带时间：接着自己的位置写
+        m.add("headset", None, &[0.5; 4000]);
+        m.flush_to(20000).unwrap();
+        // 停止时补到停止那一刻
+        m.finish(24000).unwrap();
+        let x = read_wav16k(&path).unwrap();
+        assert_eq!(x.len(), 24000);
+        let near = |i: usize, v: f32| assert!((x[i] - v).abs() < 1e-3, "x[{i}] = {} != {v}", x[i]);
+        near(100, 0.25);
+        near(4500, 0.375); // 扬声器 + 晚到那一路没被丢掉的部分
+        near(7000, 0.25);
+        near(9000, 0.75); // 两个设备同时有声音
+        near(17000, 0.5); // 扬声器停了，耳机接着
+        near(21000, 0.0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn mixer_jumps_over_gaps_and_keeps_jitter() {
+        let path = temp("mixgap");
+        let mut m = Mixer::new(TrackWriter::create(&path).unwrap());
+        m.add("a", Some(0), &[0.5; 1600]);
+        m.add("a", Some(1650), &[0.5; 1600]); // 抖动：接着写
+        m.add("a", Some(32000), &[0.5; 1600]); // 断了：落在自己的时间上
+        m.finish(0).unwrap();
+        let x = read_wav16k(&path).unwrap();
+        assert_eq!(x.len(), 33600);
+        assert!(x[3199] > 0.4 && x[3200].abs() < 1e-6 && x[31999].abs() < 1e-6 && x[32000] > 0.4);
         let _ = std::fs::remove_file(path);
     }
 
