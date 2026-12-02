@@ -35,10 +35,7 @@ pub fn default_root() -> PathBuf {
     if !cfg.storage_root.is_empty() {
         return PathBuf::from(cfg.storage_root);
     }
-    let docs = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("Documents");
+    let docs = crate::platform::home_dir().unwrap_or_default().join("Documents");
     crate::config::with_legacy(docs.join("Tingo"), docs.join("jiyao"))
 }
 
@@ -46,10 +43,12 @@ pub fn default_root() -> PathBuf {
 pub fn folder_title(title: &str) -> String {
     static UNSAFE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"[\\/:*?"<>|\s]+"#).unwrap());
     let safe = UNSAFE.replace_all(title.trim(), "_");
+    // Windows 会悄悄去掉文件夹名末尾的点，建出来的文件夹就和记下的名字对不上了
+    let safe = safe.trim_end_matches('.');
     if safe.is_empty() {
         "会议".into()
     } else {
-        safe.into_owned()
+        safe.to_string()
     }
 }
 
@@ -376,8 +375,8 @@ pub fn set_title(dir: &Path, title: Option<&str>) -> std::io::Result<()> {
 /// iOS 没有系统废纸篓：整场会议移到文稿中的「已删除会议」（「最近删除」和 iCloud 同步都认这个目录），
 /// 每次删除放进带时间戳的新批次目录，绝不覆盖同名旧会议。
 pub fn move_to_deleted(root: &Path, dir: &Path) -> std::io::Result<()> {
-    let root = root.canonicalize()?;
-    if dir.canonicalize()?.parent() != Some(root.as_path()) {
+    let root = dunce::canonicalize(&root)?;
+    if dunce::canonicalize(&dir)?.parent() != Some(root.as_path()) {
         return Err(std::io::Error::other("Invalid meeting path"));
     }
     move_into(&root, dir, DELETED_MEETINGS)
@@ -386,8 +385,8 @@ pub fn move_to_deleted(root: &Path, dir: &Path) -> std::io::Result<()> {
 /// iOS 上「只删录音」：录音文件移到「已删除录音」，保留会议文件夹名，在「文件」App 里能找回。
 /// 不放进「已删除会议」，免得在「最近删除」里显示成一场只有录音的会议、被当成删除的会议同步。
 pub fn move_audio_to_deleted(root: &Path, file: &Path) -> std::io::Result<()> {
-    let root = root.canonicalize()?;
-    let meeting = file.canonicalize()?.parent().map(Path::to_path_buf);
+    let root = dunce::canonicalize(&root)?;
+    let meeting = dunce::canonicalize(&file)?.parent().map(Path::to_path_buf);
     if !file.is_file() || meeting.as_ref().and_then(|m| m.parent()) != Some(root.as_path()) {
         return Err(std::io::Error::other("Invalid recording path"));
     }
@@ -398,14 +397,14 @@ pub const DELETED_MEETINGS: &str = "已删除会议";
 pub const DELETED_AUDIO: &str = "已删除录音";
 
 fn move_into(root: &Path, path: &Path, bin_name: &str) -> std::io::Result<()> {
-    let path = path.canonicalize()?;
+    let path = dunce::canonicalize(&path)?;
     let rel = path.strip_prefix(root).map_err(|_| std::io::Error::other("Invalid meeting path"))?.to_path_buf();
     if rel.as_os_str().is_empty() || rel.starts_with(DELETED_MEETINGS) || rel.starts_with(DELETED_AUDIO) {
         return Err(std::io::Error::other("Invalid meeting path"));
     }
     let bin = root.join(bin_name);
     std::fs::create_dir_all(&bin)?;
-    if bin.canonicalize()? != bin { return Err(std::io::Error::other("Invalid deleted meetings path")); }
+    if dunce::canonicalize(&bin)? != bin { return Err(std::io::Error::other("Invalid deleted meetings path")); }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stamp = Local::now().format("%Y%m%d-%H%M%S-%f");
     let batch = bin.join(format!("{}-{}", stamp, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
@@ -427,9 +426,9 @@ pub fn deleted_folder(root: &Path, batch: &str, id: &str) -> std::io::Result<Pat
         !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\'])
     }
     if !component(batch) || !component(id) { return Err(std::io::Error::other("Invalid deleted meeting")); }
-    let bin = root.canonicalize()?.join("已删除会议");
+    let bin = dunce::canonicalize(&root)?.join("已删除会议");
     let path = bin.join(batch).join(id);
-    if path.canonicalize()? != path || !path.is_dir() {
+    if dunce::canonicalize(&path)? != path || !path.is_dir() {
         return Err(std::io::Error::other("Invalid deleted meeting path"));
     }
     Ok(path)
@@ -561,18 +560,7 @@ pub fn storage(root: &Path, busy: impl Fn(&str) -> bool) -> Value {
     })
 }
 
-/// 路径所在磁盘的剩余空间（普通用户可用的）。路径还不存在时看最近一层存在的上级目录。
-pub fn free_bytes(path: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let existing = path.ancestors().find(|p| p.exists())?;
-    let c = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        return None;
-    }
-    #[allow(clippy::unnecessary_cast)] // 各平台字段类型不一样
-    Some(st.f_bavail as u64 * st.f_frsize as u64)
-}
+pub use crate::platform::free_bytes;
 
 #[cfg(test)]
 mod tests {
