@@ -15,9 +15,9 @@ pub struct Progress {
 pub fn destination(source: &Path, input: &str) -> Result<PathBuf, String> {
     let path = crate::platform::expand_home(input.trim()).ok_or("HOME unavailable")?;
     if !path.is_absolute() { return Err(tr("请选择绝对路径的文件夹", "Choose an absolute folder path").into()); }
-    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let path = dunce::canonicalize(&path).map_err(|e| e.to_string())?;
     if !path.is_dir() { return Err(tr("请选择文件夹", "Choose a folder").into()); }
-    let source = source.canonicalize().unwrap_or_else(|_| source.to_path_buf());
+    let source = dunce::canonicalize(&source).unwrap_or_else(|_| source.to_path_buf());
     if path == source { return Ok(path); }
     if path.starts_with(&source) || source.starts_with(&path) {
         return Err(tr("新旧目录不能互相包含，请选择另一个独立文件夹", "The folders must not contain each other").into());

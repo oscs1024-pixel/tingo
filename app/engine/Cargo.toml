@@ -12,6 +12,8 @@ axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.23.1"
 bzip2 = "0.6.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# canonicalize 在 Windows 上会得到 \\?\C:\… 这种路径，资源管理器、显示给用户都不认；能去掉前缀时去掉
+dunce = "1.0.5"
 faer = "0.22"
 hmac = "0.13.0"
 regex = "1.13.1"

@@ -269,8 +269,8 @@ impl AppState {
     }
 
     fn folder(&self, id: &str) -> ApiResult<PathBuf> {
-        let root = self.root().canonicalize().map_err(|_| not_found())?;
-        let path = root.join(id).canonicalize().map_err(|_| not_found())?;
+        let root = dunce::canonicalize(&self.root()).map_err(|_| not_found())?;
+        let path = dunce::canonicalize(&root.join(id)).map_err(|_| not_found())?;
         if path.parent() != Some(root.as_path()) || !path.is_dir() {
             return Err(not_found());
         }
@@ -1223,7 +1223,7 @@ async fn change_storage(State(s): State<Shared>, Json(r): Json<StorageDirectoryR
         let _guard = guard;
         let source = s.root();
         let target = crate::storage::destination(&source, &r.path).map_err(bad)?;
-        if source.canonicalize().ok().as_ref() == Some(&target) { return Ok(Json(json!({"root": target}))); }
+        if dunce::canonicalize(&source).ok().as_ref() == Some(&target) { return Ok(Json(json!({"root": target}))); }
         *s.storage_progress.lock().unwrap() = crate::storage::Progress { active: true, ..Default::default() };
         let result = (|| {
             if r.copy_existing {
@@ -2813,7 +2813,7 @@ mod tests {
         assert!(std::fs::read_dir(&target).unwrap().next().is_none());
         s.jobs.lock().unwrap().clear();
         let _ = change_storage(State(s.clone()), request()).await.unwrap();
-        assert_eq!(s.root(), target.canonicalize().unwrap());
+        assert_eq!(s.root(), dunce::canonicalize(&target).unwrap());
         assert_eq!(PathBuf::from(s.config().storage_root), s.root());
         let copied = target.join("2026-10-01_0900_a");
         assert_eq!(std::fs::read(copied.join("minutes-history/123.json")).unwrap(), b"history");
@@ -2822,7 +2822,7 @@ mod tests {
         assert!(!s.storage_progress.lock().unwrap().active);
         // Switching back without copying restores the original library immediately.
         let _ = change_storage(State(s.clone()), Json(StorageDirectoryReq { path: root.to_string_lossy().into(), copy_existing: false })).await.unwrap();
-        assert_eq!(s.root(), root.canonicalize().unwrap());
+        assert_eq!(s.root(), dunce::canonicalize(&root).unwrap());
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
