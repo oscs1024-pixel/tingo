@@ -2,13 +2,13 @@
    每一步都可以跳过；走完（或点"跳过引导"）后记在 localStorage，不再自动弹出，设置 → 运行环境里可以重新打开。 */
 
 import { isWindows, thisMacEn, yourMacEn } from "../platform";
-import { api, isIOS, type Config, type Job } from "../api";
-import { bindSourcePicker, downloadInit, sourcePicker, sourceSizeMb, type Source } from "../source";
+import { api, isIOS, type Job } from "../api";
+import { bindSourcePicker, downloadInit, sourcePicker, sourceSizeMb } from "../source";
 import { $, $maybe, errorMessage, esc, ICON, main, toast } from "../dom";
-import { lang, t } from "../i18n";
+import { t } from "../i18n";
 import { poll } from "../poll";
 import { refreshEnv, refreshMeetings } from "../sidebar";
-import { isBusy, needsModels, S } from "../state";
+import { DEFAULT_ASR, isBusy, needsModels, S } from "../state";
 
 const KEY = "tingo.onboarded";
 
@@ -86,32 +86,6 @@ function go(d: number): void {
   draw();
 }
 
-/** 下载多语种模型要多大：基础模型（标点、声纹、VAD）+ SenseVoice */
-/** 多语种：SenseVoice 比默认的 Paraformer 大多少（MB），首次下载的大小按它调整 */
-let sizeDelta: number | undefined;
-async function multilingualDelta(): Promise<number> {
-  try {
-    const r = await api<{ models: { id: string; size_mb: number }[] }>("/api/models");
-    const size = (id: string) => r.models.find((m) => m.id === id)?.size_mb ?? 0;
-    return size("sensevoice") && size("paraformer") ? size("sensevoice") - size("paraformer") : 0;
-  } catch {
-    return 0;
-  }
-}
-
-/** 引导里显示的首次下载大小：按选的线路，多语种再换成 SenseVoice 的大小 */
-const firstDownloadMb = (multilingual: boolean, src?: Source): number => sourceSizeMb(src) + (multilingual ? (sizeDelta ?? 0) : 0);
-
-/** 非中文界面：会议语言设成自动识别，再下载 SenseVoice（连同基础模型，下完自动设为当前模型） */
-async function downloadMultilingual(): Promise<Job> {
-  const c = await api<Config>("/api/config");
-  await api("/api/config", {
-    method: "PUT",
-    json: { base_url: c.base_url, model: c.model, api_key: null, hotwords: c.hotwords, webhook: c.webhook, secret: null, asr_language: "auto" },
-  });
-  return api<Job>("/api/models/sensevoice/download", downloadInit());
-}
-
 const BODY: Record<Step, () => void> = {
   hello() {
     $("#wlBody").innerHTML = `
@@ -141,44 +115,39 @@ const BODY: Record<Step, () => void> = {
       box.innerHTML = `<h2>${t("识别模型", "Speech model")}</h2><p class="hint">${t("第一次转写时会自动下载识别模型（约 2 GB），之后离线可用。", "The speech model downloads automatically on first use (about 2 GB), then works offline.")}</p>`;
       return;
     }
+    const name = esc(env.asr_model ?? DEFAULT_ASR.name);
     if (!needsModels()) {
-      box.innerHTML = `<h2>${t("识别模型", "Speech model")}</h2><div class="wl-ok">✓ ${t(`已就绪：${env.asr_model ?? "Paraformer-large"}`, `Ready: ${env.asr_model ?? "Paraformer-large"}`)}</div>
-        <p class="hint">${
-          env.asr_model === "SenseVoice"
-            ? t("在设置 → 识别模型里还可以换成 Paraformer-large（纯中文会议更准）或 Fun-ASR-Nano（最准）。", "For all-Chinese meetings you can switch to Paraformer-large or Fun-ASR-Nano (most accurate) in Settings → Speech model.")
-            : t("在设置 → 识别模型里还可以换成 SenseVoice（多语种）或 Fun-ASR-Nano（更准）。", "You can switch to SenseVoice (multilingual) or Fun-ASR-Nano (most accurate) in Settings → Speech model.")
-        }</p>`;
+      box.innerHTML = `<h2>${t("识别模型", "Speech model")}</h2><div class="wl-ok">✓ ${t(`已就绪：${name}`, `Ready: ${name}`)}</div>
+        <p class="hint">${t("可以在「设置 → 识别模型」中切换模型。", "To change models, go to Settings → Speech model.")}</p>`;
       return;
     }
-    // 默认的 Paraformer 只认中文。界面不是中文的人多半开英文（或日、韩语）会，改下多语种的 SenseVoice、会议语言自动识别
-    const multilingual = lang() !== "zh";
-    const intro = multilingual
-      ? `<p class="hint">One-time download (~<span id="dlSize">${firstDownloadMb(true)}</span> MB); recognition then works fully offline. Tingo will use <b>SenseVoice</b>, which recognizes English, Chinese, Japanese, Korean and Cantonese, even mixed in one meeting. For all-Chinese meetings you can switch to Paraformer-large in Settings → Speech model.</p>`
-      : `<p class="hint">${t(`只需下载一次（约 <span id="dlSize">${firstDownloadMb(false)}</span> MB），之后识别全程离线。`, `One-time download (~<span id="dlSize">${firstDownloadMb(false)}</span> MB); recognition then works fully offline.`)}</p>`;
+    const size = `<span id="dlSize">${sourceSizeMb()}</span> MB`;
+    const intro = t(
+      `只需下载一次 <b>${name}</b> 和配套模型（约 ${size}），之后就能离线转写。`,
+      `Download <b>${name}</b> and its supporting models once (about ${size}) to transcribe offline.`,
+    );
     box.innerHTML = `
       <h2>${t("下载识别模型", "Download the speech model")}</h2>
-      ${intro}
+      <p class="hint">${intro}</p>
       ${
         dl
           ? `<div class="asr-prog" style="width:100%"><div class="asr-bar"><i id="wlBar"></i></div><small id="wlText">${esc(dl.stage || t("准备下载…", "Starting download…"))}</small></div>`
           : `${sourcePicker()}<button class="btn primary" id="wlDl">${ICON.download}${t("下载模型", "Download")}</button>`
       }`;
-    bindSourcePicker(box, (src) => ($("#dlSize").textContent = String(firstDownloadMb(multilingual, src))));
+    bindSourcePicker(box, (src) => ($("#dlSize").textContent = String(sourceSizeMb(src))));
     const b = $maybe("#wlDl");
     if (b)
       b.onclick = async () => {
         try {
-          const job = multilingual ? await downloadMultilingual() : await api<Job>("/api/models/download", downloadInit());
+          const job = await api<Job>("/api/models/download", downloadInit());
           S.jobs = [...S.jobs, job];
           poll();
-          BODY.model();
-          watchDownload();
+          if (step === "model" && box.isConnected) BODY.model();
         } catch (e) {
           toast(errorMessage(e), true);
         }
       };
     if (dl) watchDownload();
-    if (multilingual && sizeDelta === undefined && !dl) void multilingualDelta().then((d) => ((sizeDelta = d), step === "model" && BODY.model()));
   },
 
   perm() {
@@ -284,9 +253,9 @@ const BODY: Record<Step, () => void> = {
 function watchDownload(): void {
   const tick = () => {
     if (step !== "model" || !$maybe("#wlBody")) return;
-    const j = S.jobs.find((x) => x.kind === "models");
-    if (!j || !isBusy(j)) {
-      refreshEnv().then(() => step === "model" && BODY.model());
+    const j = S.jobs.find((x) => x.kind === "models" && isBusy(x));
+    if (!j) {
+      refreshEnv().then(() => step === "model" && $maybe("#wlBody") && BODY.model());
       return;
     }
     const m = /([\d.]+)\s*\/\s*([\d.]+)/.exec(j.stage ?? "");

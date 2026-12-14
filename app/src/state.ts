@@ -34,6 +34,7 @@ const LABELS: Partial<Record<JobState, [string, string]>> = {
   downloading: ["下载识别模型", "Downloading speech model"],
   merging: ["正在合并", "Merging"],
 };
+export const DEFAULT_ASR = { id: "x-asr", name: "X-ASR zh-en" };
 /** 桌面版还没下载识别模型（Python 版会在首次转写时自动下载，不用这个判断）。 */
 export const needsModels = (): boolean => !!S.env?.models_downloadable && !S.env.model_cached;
 
@@ -48,7 +49,10 @@ export const jobOf = (meeting: string): Job | undefined => S.jobs.find((j) => j.
 /** 任务标题：会议名（去掉日期时间前缀），或者下载的模型 */
 export function jobTitle(j: Job): string {
   if (j.kind === "update") return t("下载新版 Tingo", "Downloading Tingo update");
-  if (j.kind === "models") return `${isBusy(j) ? t("下载识别模型", "Downloading speech model") : t("识别模型", "Speech model")}${j.meeting && j.meeting !== "paraformer" ? ` · ${j.meeting}` : ""}`;
+  if (j.kind === "models") {
+    const name = j.meeting === DEFAULT_ASR.id ? DEFAULT_ASR.name : j.meeting;
+    return `${isBusy(j) ? t("下载识别模型", "Downloading speech model") : t("识别模型", "Speech model")}${name ? ` · ${name}` : ""}`;
+  }
   const known = S.meetings.find((m) => m.id === j.meeting)?.title;
   return known || (j.meeting ?? "").replace(/^\d{4}-\d{2}-\d{2}_\d{4}_/, "") || t("会议", "Meeting");
 }

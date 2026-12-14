@@ -1,4 +1,4 @@
-/* 识别模型从哪儿下：国内镜像还是 GitHub，让用户选，记在本机。
+/* 识别模型从哪儿下：国内镜像还是官方源，让用户选，记在本机。
    首页、新手引导、设置 → 识别模型 三个下载入口共用。 */
 
 import { lang, t } from "./i18n";
@@ -29,18 +29,15 @@ function setModelSource(v: Source): void {
 
 /** 首次下载的大小（MB），按选的线路 */
 export const sourceSizeMb = (src: Source = modelSource()): number =>
-  (src === "cn" ? S.env?.models_size_mb_cn : S.env?.models_size_mb) ?? 330;
+  src === "cn" ? S.env?.models_size_mb_cn ?? S.env?.models_size_mb ?? 645 : S.env?.models_size_mb ?? 644;
 
 /** 下载请求带上线路 */
 export const downloadInit = (): RequestInit & { json: unknown } => ({ json: { source: modelSource() } });
 
 const hint = (src: Source): string =>
   src === "cn"
-    ? t(
-        "ModelScope、hf-mirror，国内快。标点模型镜像上只有完整版，所以总共大一些。",
-        "ModelScope and hf-mirror — fast in mainland China. Only the full punctuation model is mirrored, so it's a bit larger.",
-      )
-    : t("sherpa-onnx 官方发布，体积最小；国内可能非常慢。", "Official sherpa-onnx releases — smallest; can be very slow in mainland China.");
+    ? t("国内线路使用 hf-mirror 和 ModelScope 等镜像。", "Uses mirrors such as hf-mirror and ModelScope in mainland China.")
+    : t("从 Hugging Face 和 GitHub 等官方源下载。", "Downloads from original sources such as Hugging Face and GitHub.");
 
 export function sourcePicker(): string {
   const cur = modelSource();
@@ -49,7 +46,7 @@ export function sourcePicker(): string {
       <span>${t("下载线路", "Download from")}</span>
       <div class="seg fit">
         <button data-src="cn" class="${cur === "cn" ? "on" : ""}">${t("国内镜像", "China mirror")}</button>
-        <button data-src="github" class="${cur === "github" ? "on" : ""}">GitHub</button>
+        <button data-src="github" class="${cur === "github" ? "on" : ""}">${t("官方源", "Original source")}</button>
       </div>
       <small id="srcHint">${hint(cur)}</small>
     </div>`;

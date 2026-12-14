@@ -10,7 +10,8 @@ use tingo_engine::{asr, audio, chunked, record};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let speed: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1.0);
-    let engine = Arc::new(asr::Engine::load(&asr::ModelPaths::new(&args[1]), asr::AsrKind::Paraformer, &[], "zh", 4).expect("加载模型"));
+    let paths = asr::ModelPaths::new(&args[1]);
+    let engine = Arc::new(asr::Engine::load(&paths, paths.active(), &[], "zh", 4).expect("加载模型"));
     let samples = audio::read_wav16k(Path::new(&args[2])).expect("读 wav");
     let dir = std::env::temp_dir().join(format!("tingo-live-sim-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

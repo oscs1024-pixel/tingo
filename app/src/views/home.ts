@@ -7,7 +7,7 @@ import { t } from "../i18n";
 import { api, isIOS, type Job, type MeetingSummary } from "../api";
 import { $, $maybe, errorMessage, esc, ICON, main, toast } from "../dom";
 import { poll } from "../poll";
-import { isBusy, needsModels, S } from "../state";
+import { DEFAULT_ASR, isBusy, needsModels, S } from "../state";
 import { bindSourcePicker, downloadInit, sourcePicker, sourceSizeMb } from "../source";
 import { dismissJob, renderTasks } from "../tasks";
 import { animatePanel, haptic } from "../motion";
@@ -82,9 +82,10 @@ export function updateHome(job: Job, prev: Job, forceRender = false): void {
 
 function downloadPanel(): string {
   const mb = sourceSizeMb();
+  const name = esc(S.env?.asr_model ?? DEFAULT_ASR.name);
   return `
     <div class="live-head" style="color:var(--blue)">${t("第一次使用", "First run")}</div>
-    <div class="timer" style="font-size:22px;margin:12px 0 6px;font-family:var(--font)">${t(`先下载识别模型（约 <span id="dlSize">${mb}</span> MB）`, `Download the speech model first (~<span id="dlSize">${mb}</span> MB)`)}</div>
+    <div class="timer" style="font-size:22px;margin:12px 0 6px;font-family:var(--font)">${t(`先下载 ${name}（约 <span id="dlSize">${mb}</span> MB）`, `Download ${name} (~<span id="dlSize">${mb}</span> MB)`)}</div>
     <div class="proc-note">${isIOS() ? t("只需下载一次，建议连着 Wi-Fi。识别、区分说话人都在这台手机上完成，录音不会上传。", "One-time download — Wi-Fi recommended. Recognition and speaker separation run on this iPhone — your audio is never uploaded.") : t(`只需下载一次。识别、区分说话人都在这台电脑上完成，录音不会上传。`, `One-time download. Recognition and speaker separation run on ${thisMacEn()} — your audio is never uploaded.`)}</div>
     ${sourcePicker()}
     <div class="glass-foot">
@@ -140,7 +141,7 @@ const downloadingView = () => `
   <div class="live-head" style="color:var(--blue)"><span class="live-dot" style="background:var(--cyan)"></span>${t("下载识别模型", "Downloading the speech model")}</div>
   <div class="timer" id="dlText" style="font-size:22px;margin:12px 0 10px">0 MB</div>
   <div class="steps" style="grid-template-columns:1fr"><div class="step now"><div class="bar"><div id="dlBar" style="position:absolute;inset:0 auto 0 0;width:0;background:linear-gradient(90deg,var(--cyan),var(--blue));border-radius:99px"></div></div></div></div>
-  <div class="proc-note">${t("识别模型来自 ModelScope，标点和声纹模型来自 GitHub；网络中断会自动续传", "Speech model from ModelScope, punctuation and voiceprint models from GitHub — interrupted downloads resume automatically")}</div>`;
+  <div class="proc-note">${t("网络中断后可继续下载，已下载的部分会保留。", "If the connection drops, the download can resume where it left off.")}</div>`;
 
 function updateDownloading(job: Job): void {
   const m = /([\d.]+)\s*\/\s*([\d.]+)/.exec(job.stage ?? "");

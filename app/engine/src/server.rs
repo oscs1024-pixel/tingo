@@ -308,10 +308,10 @@ impl AppState {
         if let Some(e) = current() {
             return Ok(e);
         }
-        if !paths.base_ready() || !paths.asr_ready(kind) {
+        if !paths.ready_for(kind) {
             return Err(tr(
-                "识别模型还没有下载，先在首页下载（约 330 MB）",
-                "The speech recognition model isn't downloaded yet. Download it on the home page first (about 330 MB)",
+                "识别模型还没有下载，请先在首页下载",
+                "Download the speech recognition model on the home page first.",
             )
             .into());
         }
@@ -790,6 +790,9 @@ fn spawn_job(state: &Shared, id: &str, work: impl FnOnce(&AppState, &str) -> Res
 
 async fn env(State(s): State<Shared>) -> Json<Value> {
     let cfg = s.config();
+    let paths = s.model_paths();
+    let active = paths.active();
+    let model = models::catalog().into_iter().find(|m| m.kind == active).expect("registered ASR model");
     let s2 = s.clone();
     let llm_ready = !cfg.llm.api_key.is_empty()
         || tokio::task::spawn_blocking(move || summarize::is_ollama(&s2.config().llm))
@@ -802,11 +805,11 @@ async fn env(State(s): State<Shared>) -> Json<Value> {
         "ffmpeg": true, // 桌面版不需要 ffmpeg
         "merge": true,  // 能合并会议、接着录；界面按这个决定显不显示入口（Python 版后端没有）
         "system_audio": system_audio_supported(&s.opt.recorder_bin),
-        "model_cached": s.model_paths().base_ready() && s.model_paths().asr_ready(s.model_paths().active()),
-        "asr_model": models::catalog().iter().find(|m| m.kind == s.model_paths().active()).map(|m| m.name),
+        "model_cached": paths.ready_for(active),
+        "asr_model": model.name,
         "models_downloadable": true, // 桌面版：模型在界面里下载（Python 版首次转写时自动下载，没有这个字段）
-        "models_size_mb": models::total_size(models::Source::Github) / 1_000_000,
-        "models_size_mb_cn": models::total_size(models::Source::Cn) / 1_000_000,
+        "models_size_mb": models::size_mb(&paths, &model, models::Source::Github),
+        "models_size_mb_cn": models::size_mb(&paths, &model, models::Source::Cn),
         "model_loaded": s.engine_loaded(),
         "llm_ready": llm_ready,
         "llm_model": cfg.llm.model,
@@ -2525,8 +2528,10 @@ async fn list_asr_models(State(s): State<Shared>) -> Json<Value> {
                 "id": m.kind.id(),
                 "name": m.name,
                 "desc": m.desc,
-                "size_mb": m.size / 1_000_000,
-                "ready": paths.asr_ready(m.kind),
+                "size_mb": models::size_mb(&paths, m, models::Source::Github),
+                "size_mb_cn": models::size_mb(&paths, m, models::Source::Cn),
+                "default": m.kind == AsrKind::DEFAULT,
+                "ready": paths.ready_for(m.kind),
                 "active": m.kind == active,
             });
             if m.kind == AsrKind::AppleSpeech {
@@ -2587,8 +2592,13 @@ async fn download_model(
 ) -> ApiResult<Json<Job>> {
     let kind = model_kind(&id)?;
     let source = download_source(body)?;
+    start_model_download(s, kind, source, false)
+}
+
+/// 首页和设置共用下载流程；首页下载完成后预加载，方便直接试录。
+fn start_model_download(s: Shared, kind: AsrKind, source: models::Source, preload: bool) -> ApiResult<Json<Job>> {
     let paths = s.model_paths();
-    if kind != AsrKind::AppleSpeech && paths.base_ready() && paths.asr_ready(kind) {
+    if (preload || kind != AsrKind::AppleSpeech) && paths.ready_for(kind) {
         return Err(bad(tr("这个模型已经下载好了", "This model is already downloaded")));
     }
     let job = Job::new("models", kind.id(), "downloading");
@@ -2605,6 +2615,7 @@ async fn download_model(
             })
         })?;
         paths.set_active(kind).map_err(|e| e.to_string())?;
+        if preload { st.engine()?; }
         Ok(())
     });
     Ok(Json(job))
@@ -2613,13 +2624,13 @@ async fn download_model(
 async fn use_model(State(s): State<Shared>, UrlPath(id): UrlPath<String>) -> ApiResult<Json<Value>> {
     let kind = model_kind(&id)?;
     let paths = s.model_paths();
-    if !paths.asr_ready(kind) {
+    if !paths.ready_for(kind) {
         return Err(bad(tr("这个模型还没有下载", "This model isn't downloaded yet")));
     }
     if kind == AsrKind::AppleSpeech {
         let bin = s.opt.recorder_bin.clone(); let lang = s.config().asr_language;
         let status = tokio::task::spawn_blocking(move || crate::apple_speech::status(&bin, &lang)).await.map_err(|e| bad(e.to_string()))?.map_err(bad)?;
-        if !status.available || !status.ready || !paths.base_ready() { return Err(bad("请先检查／安装模型 / Check and install models first")); }
+        if !status.available || !status.ready { return Err(bad("请先检查／安装模型 / Check and install models first")); }
     }
     paths.set_active(kind).map_err(|e| bad(e.to_string()))?;
     // 下次转写时按新模型加载；正在进行的转写用的还是旧引擎，不受影响
@@ -2647,20 +2658,8 @@ async fn delete_model(State(s): State<Shared>, UrlPath(id): UrlPath<String>) -> 
 
 async fn download_models(State(s): State<Shared>, body: Option<Json<DownloadReq>>) -> ApiResult<Json<Job>> {
     let source = download_source(body)?;
-    if s.model_paths().ready() {
-        return Err(bad(tr("模型已经下载好了", "The models are already downloaded")));
-    }
-    let job = Job::new("models", "", "downloading");
-    s.start_job(job.clone())?;
-    spawn_job(&s, &job.id, move |st, id| {
-        models::ensure(&st.model_paths(), source, |done, total| {
-            st.update(id, |j| {
-                j.stage = format!("{:.0} / {:.0} MB", done as f64 / 1e6, total as f64 / 1e6)
-            })
-        })?;
-        st.engine().map(|_| ())
-    });
-    Ok(Json(job))
+    let kind = s.model_paths().active();
+    start_model_download(s, kind, source, true)
 }
 
 // ---------- 检查更新（桌面版） ----------
@@ -3136,12 +3135,30 @@ mod tests {
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
+    #[tokio::test]
+    async fn new_install_advertises_one_bilingual_default() {
+        let (s, root, _) = test_state("default-asr");
+        let list = list_asr_models(State(s.clone())).await.0;
+        assert_eq!(list["active"], "x-asr");
+        let models = list["models"].as_array().unwrap();
+        assert_eq!(models.iter().filter(|m| m["default"] == true).count(), 1);
+        let first = &models[0];
+        assert_eq!(first["name"], "X-ASR zh-en");
+        assert_eq!(first["default"], true);
+        assert_eq!(first["active"], true);
+        assert_eq!(first["ready"], false);
+        assert_eq!(first["size_mb"], 644);
+        assert_eq!(first["size_mb_cn"], 645);
+        assert!(use_model(State(s.clone()), UrlPath("x-asr".into())).await.is_err());
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn apple_model_status_switch_and_unavailable() {
         let (s, root, _) = test_state("apple-models");
         let paths = s.model_paths();
-        for p in paths.base().into_iter().chain(paths.asr_files(AsrKind::Paraformer)) {
+        for p in paths.required_files(AsrKind::Paraformer) {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, "test").unwrap();
         }

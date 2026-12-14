@@ -1,6 +1,5 @@
 //! 识别引擎：sherpa-onnx 运行识别模型 + Silero VAD + CT-Transformer 标点 + CAM++ 声纹。
-//! 识别模型默认 FunASR Paraformer-large（int8），可以换成 SenseVoice（更快、多语种）、
-//! Fun-ASR-Nano（更准、支持热词，慢几倍）、X-ASR（中英双语、流式模型）或 Parakeet（英文），见 [`AsrKind`]。
+//! 默认使用中英双语 X-ASR zh-en。其他引擎见 [`AsrKind`]。
 //!
 //! 这条路线的选型依据见 spike/sherpa/RESULTS.md。识别结果没有逐字时间戳，
 //! 所以按 VAD 切出的语音段识别、每段提一个声纹，说话人以语音段为单位判断。
@@ -21,7 +20,7 @@ pub const SR: usize = 16000;
 /// X-ASR 的文件（1.92 秒一块的流式模型：几个版本里最准的，延迟对逐段识别无所谓）
 pub const XASR_FILES: [&str; 4] = ["encoder-1920ms.onnx", "decoder-1920ms.onnx", "joiner-1920ms.onnx", "tokens.txt"];
 
-/// 可选的识别模型。VAD、标点、声纹三个基础模型大家共用。
+/// 识别模型共用 VAD 和声纹模型，只有部分引擎需要独立标点模型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsrKind {
     Paraformer,
@@ -35,7 +34,8 @@ pub enum AsrKind {
 }
 
 impl AsrKind {
-    pub const ALL: [AsrKind; 6] = [AsrKind::Paraformer, AsrKind::SenseVoice, AsrKind::FunAsrNano, AsrKind::AppleSpeech, AsrKind::Parakeet, AsrKind::XAsr];
+    pub const DEFAULT: Self = Self::XAsr;
+    pub const ALL: [Self; 6] = [Self::XAsr, Self::Paraformer, Self::SenseVoice, Self::FunAsrNano, Self::AppleSpeech, Self::Parakeet];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -59,7 +59,7 @@ impl AsrKind {
 
     /// 模型自己会加标点（不用再过 CT-Transformer）。SenseVoice 按 VAD 切出的短段识别时基本不出标点，照样要过；
     /// Parakeet、X-ASR 自带标点和大小写
-    fn punctuates(self) -> bool {
+    pub(crate) fn punctuates(self) -> bool {
         matches!(self, AsrKind::FunAsrNano | AsrKind::AppleSpeech | AsrKind::Parakeet | AsrKind::XAsr)
     }
 }
@@ -126,8 +126,8 @@ impl ModelPaths {
             AsrKind::XAsr => XASR_FILES.iter().map(|f| d.join(f)).collect(),
         }
     }
-    pub fn base(&self) -> [PathBuf; 3] {
-        [self.vad(), self.punct(), self.speaker()]
+    pub fn base(&self) -> [PathBuf; 2] {
+        [self.vad(), self.speaker()]
     }
     pub fn base_ready(&self) -> bool {
         self.base().iter().all(|p| p.is_file())
@@ -135,20 +135,35 @@ impl ModelPaths {
     pub fn asr_ready(&self, kind: AsrKind) -> bool {
         self.asr_files(kind).iter().all(|p| p.is_file())
     }
-    /// 默认的一套（基础模型 + Paraformer）是否齐全：首次启动下载的就是这一套
+    /// 下载检查与实际加载使用同一组必需文件。
+    pub(crate) fn required_files(&self, kind: AsrKind) -> impl Iterator<Item = PathBuf> {
+        self.base().into_iter()
+            .chain((!kind.punctuates()).then(|| self.punct()))
+            .chain(self.asr_files(kind))
+    }
+    pub fn ready_for(&self, kind: AsrKind) -> bool {
+        self.required_files(kind).all(|p| p.is_file())
+    }
     pub fn ready(&self) -> bool {
-        self.base_ready() && self.asr_ready(AsrKind::Paraformer)
+        self.ready_for(self.active())
     }
     fn active_file(&self) -> PathBuf {
         self.dir.join("active-asr.txt")
     }
-    /// 当前选用的识别模型；没选过或者选的那个文件不全时用 Paraformer
+    /// 优先使用用户选择。早期版本首次下载 Paraformer 后没有写选择文件，
+    /// 升级时若只有这套模型可用，继续支持离线录音。
     pub fn active(&self) -> AsrKind {
-        std::fs::read_to_string(self.active_file())
+        if let Some(kind) = std::fs::read_to_string(self.active_file())
             .ok()
             .and_then(|s| AsrKind::from_id(s.trim()))
             .filter(|&k| self.asr_ready(k))
-            .unwrap_or(AsrKind::Paraformer)
+        {
+            return kind;
+        }
+        if !self.asr_ready(AsrKind::DEFAULT) && self.ready_for(AsrKind::Paraformer) {
+            return AsrKind::Paraformer;
+        }
+        AsrKind::DEFAULT
     }
     pub fn set_active(&self, kind: AsrKind) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
@@ -212,8 +227,7 @@ fn funasr_nano_language(lang: &str) -> Option<String> {
 impl Engine {
     /// `language` 是配置里的会议语言（zh | en | auto），只有 SenseVoice、Fun-ASR-Nano 用
     pub fn load(models: &ModelPaths, kind: AsrKind, hotwords: &[String], language: &str, threads: i32) -> Result<Self, String> {
-        let files = models.base().into_iter().chain(models.asr_files(kind));
-        if let Some(missing) = files.into_iter().find(|p| !p.is_file()) {
+        if let Some(missing) = models.required_files(kind).find(|p| !p.is_file()) {
             let m = missing.display();
             return Err(tr(&format!("缺少模型文件：{m}"), &format!("Missing model file: {m}")).into());
         }
