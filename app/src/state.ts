@@ -22,6 +22,9 @@ export const S: {
 const BUSY = new Set<JobState>(["recording", "saving", "finalizing", "loading", "transcribing", "summarizing", "downloading", "merging"]);
 export const isBusy = (j: Job | undefined): boolean => !!j && BUSY.has(j.state);
 
+/** 计时器和侧边栏显示累计时长。实时转写和重点标记仍按当前段定位。 */
+export const recordingMs = (j: Job): number => (j.prior_ms ?? 0) + (j.elapsed ?? 0) * 1000;
+
 const LABELS: Partial<Record<JobState, [string, string]>> = {
   saving: ["正在保存", "Saving"],
   finalizing: ["转写最后一段", "Transcribing the last part"],
@@ -129,6 +132,7 @@ export function progressOf(j: Job): number {
 /** 一句话说清任务现在在干什么 */
 export function jobDetail(j: Job): string {
   if (j.state === "error") return j.error || t("没有完成", "Didn't finish");
+  if (j.kind === "recover") return j.state === "done" ? t("录音已恢复", "Recording recovered") : t("正在恢复录音", "Recovering recording");
   if (j.state === "done") return j.kind === "models" || j.kind === "update" ? t("下载完成", "Downloaded") : j.kind === "merge" ? t("已合并", "Merged") : t("纪要已生成", "Minutes ready");
   if (j.state === "merging") return j.stage || stateLabel(j.state);
   if (j.kind === "models" || j.kind === "update") return j.stage || t("准备下载…", "Starting download…");

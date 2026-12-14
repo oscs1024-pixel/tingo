@@ -14,6 +14,7 @@ import json
 import re
 from datetime import date, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from . import terms
 from .config import env_var, load, with_legacy
@@ -57,8 +58,14 @@ def new_folder(root: Path, title: str, when: datetime | None = None) -> Path:
 
 
 def save_transcript(tr: Transcript, out_dir: Path) -> None:
-    tr.save(out_dir / TRANSCRIPT_JSON)
-    (out_dir / TRANSCRIPT_MD).write_text(tr.to_markdown(), encoding="utf-8")
+    # 先完成两份文件的写入，避免修改片段时中断导致原始转写被截断。
+    with TemporaryDirectory(prefix=".transcript-", dir=out_dir) as staging:
+        raw = Path(staging) / TRANSCRIPT_JSON
+        md = Path(staging) / TRANSCRIPT_MD
+        tr.save(raw)
+        md.write_text(tr.to_markdown(), encoding="utf-8")
+        md.replace(out_dir / TRANSCRIPT_MD)
+        raw.replace(out_dir / TRANSCRIPT_JSON)
 
 
 def meeting_date(folder: Path) -> date:

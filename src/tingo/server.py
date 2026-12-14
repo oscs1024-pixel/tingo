@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import math
 import os
@@ -155,6 +156,15 @@ class RecordRequest(BaseModel):
 
 class SpeakersRequest(BaseModel):
     names: list[str]
+    revision: str | None = None
+
+
+class AssignSpeakerRequest(BaseModel):
+    revision: str
+    source_id: int
+    indices: list[int]
+    target_id: int | None = None
+    new_name: str | None = None
 
 
 class MinutesRequest(BaseModel):
@@ -343,6 +353,7 @@ def create_app(root: Path | None = None) -> FastAPI:
     root = (root or Path(config.env_var("ROOT") or meetings.DEFAULT_ROOT)).expanduser()
     app = FastAPI(title="tingo", docs_url=None, redoc_url=None)
     lock = threading.Lock()  # 保护 jobs 列表和录音状态
+    speaker_edits = threading.Lock()
     jobs: list[Job] = []  # 进行中和刚结束（还没被界面收起）的任务，按开始先后
     # 正在进行的那一场录音；auto 是自动结束的判断（record.AutoStop），watch_stop 让检查线程退出
     state: dict = {"recording": None, "live": None, "hotwords": [], "auto": None, "watch_stop": None, "testing": False}
@@ -931,6 +942,10 @@ def create_app(root: Path | None = None) -> FastAPI:
             raise HTTPException(500, i18n.tr(f"复制示例会议失败：{e}", f"Couldn't copy the sample meeting: {e}")) from e
         return {"id": name}
 
+    def speaker_snapshot(path: Path) -> tuple[Transcript, str]:
+        raw = (path / TRANSCRIPT_JSON).read_bytes()
+        return Transcript.from_json(raw), hashlib.sha256(raw).hexdigest()
+
     @app.get("/api/meetings/{meeting_id}")
     def get_meeting(meeting_id: str) -> dict:
         path = folder(meeting_id)
@@ -945,22 +960,26 @@ def create_app(root: Path | None = None) -> FastAPI:
             "path": str(path),
         }
         if info["has_transcript"]:
-            tr = Transcript.load(path / TRANSCRIPT_JSON)
+            tr, data["transcript_revision"] = speaker_snapshot(path)
             order = tr.speakers_in_order()
             data["speaker_list"] = [
-                {"index": i, "name": tr.name_of(s), "custom": s in tr.speaker_names} for i, s in enumerate(order)
+                {"id": s, "index": i, "name": tr.name_of(s), "custom": s in tr.speaker_names}
+                for i, s in enumerate(order)
             ]
-            index_of_name = {tr.name_of(s): i for i, s in enumerate(order)}
-            data["turns"] = [
-                {
-                    "speaker": t.speaker,
-                    "color": index_of_name.get(t.speaker, 0),
-                    "start_ms": t.start_ms,
-                    "ts": fmt_ts(t.start_ms),
-                    "text": t.text,
-                }
-                for t in tr.turns()
-            ]
+            by_id = {speaker: i for i, speaker in enumerate(order)}
+            for speaker, group in itertools.groupby(enumerate(tr.sentences), key=lambda pair: pair[1].speaker):
+                clips = [{"index": i, "start_ms": s.start_ms, "end_ms": s.end_ms, "text": s.text} for i, s in group]
+                start = clips[0]["start_ms"]
+                data["turns"].append(
+                    {
+                        "speaker": tr.name_of(speaker),
+                        "color": by_id[speaker],
+                        "start_ms": start,
+                        "ts": fmt_ts(start),
+                        "text": "".join(c["text"] for c in clips),
+                        "clips": clips,
+                    }
+                )
         return data
 
     @app.get("/api/meetings/{meeting_id}/audio")
@@ -971,13 +990,60 @@ def create_app(root: Path | None = None) -> FastAPI:
         # 显式给标准类型：按扩展名猜的 m4a 类型在 WKWebView（pywebview 窗口）里可能播不了
         return FileResponse(audio, media_type=AUDIO_MIME.get(audio.suffix.lower()))
 
+    def editable_transcript(meeting_id: str, revision: str | None) -> tuple[Path, Transcript]:
+        path = folder(meeting_id)
+        if is_busy(meeting_id):
+            raise HTTPException(409, busy_msg())
+        try:
+            tr, current = speaker_snapshot(path)
+        except (OSError, ValueError) as e:
+            raise HTTPException(400, i18n.tr("还没有转写", "No transcript yet")) from e
+        if revision is not None and revision != current:
+            raise HTTPException(
+                409,
+                i18n.tr("转写已更新，请重新打开会议再修改", "Transcript changed. Reopen the meeting and try again."),
+            )
+        return path, tr
+
     @app.put("/api/meetings/{meeting_id}/speakers")
     def put_speakers(meeting_id: str, req: SpeakersRequest) -> dict:
-        path = folder(meeting_id)
-        tr = Transcript.load(path / TRANSCRIPT_JSON)
-        tr.speaker_names = {s: n.strip() for s, n in zip(tr.speakers_in_order(), req.names) if n.strip()}
-        meetings.save_transcript(tr, path)
-        return get_meeting(meeting_id)
+        with speaker_edits:
+            path, tr = editable_transcript(meeting_id, req.revision)
+            tr.speaker_names = {s: n.strip() for s, n in zip(tr.speakers_in_order(), req.names) if n.strip()}
+            meetings.save_transcript(tr, path)
+            return get_meeting(meeting_id)
+
+    @app.put("/api/meetings/{meeting_id}/speakers/assign")
+    def assign_speaker(meeting_id: str, req: AssignSpeakerRequest) -> dict:
+        with speaker_edits:
+            path, tr = editable_transcript(meeting_id, req.revision)
+            if not req.indices or any(
+                not 0 <= i < len(tr.sentences) or tr.sentences[i].speaker != req.source_id for i in req.indices
+            ):
+                raise HTTPException(
+                    400, i18n.tr("请选择同一位说话人的有效片段", "Select valid clips from one speaker.")
+                )
+            order = tr.speakers_in_order()
+            target = req.target_id
+            name = (req.new_name or "").strip()
+            if target is None and 0 < len(name) <= 40 and "\n" not in name and "\r" not in name:
+                if any(tr.name_of(s) == name for s in order):
+                    raise HTTPException(
+                        400,
+                        i18n.tr("已有同名说话人，请从列表中选择", "This name already exists. Select it from the list."),
+                    )
+                target = next(i for i in itertools.count() if i not in order)
+                tr.speaker_names[target] = name
+            elif req.new_name is not None or target not in order or target == req.source_id:
+                raise HTTPException(
+                    400, i18n.tr("请选择其他说话人或输入新名字", "Select a different speaker or enter a new name.")
+                )
+            for i in req.indices:
+                tr.sentences[i].speaker = target
+            if not any(line.speaker == req.source_id for line in tr.sentences):
+                tr.speaker_names.pop(req.source_id, None)
+            meetings.save_transcript(tr, path)
+            return get_meeting(meeting_id)
 
     @app.put("/api/meetings/{meeting_id}/minutes")
     def put_minutes(meeting_id: str, req: MinutesRequest) -> dict:

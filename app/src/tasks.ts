@@ -4,7 +4,7 @@ import { dismissLocalJob } from "./local-jobs";
 import { t } from "./i18n";
 import { api, type Job } from "./api";
 import { $maybe, esc, fmt } from "./dom";
-import { isBusy, jobDetail, jobTitle, progressOf, S } from "./state";
+import { isBusy, jobDetail, jobTitle, progressOf, recordingMs, S } from "./state";
 
 const linkOf = (j: Job) =>
   j.state === "recording"
@@ -28,7 +28,7 @@ function item(j: Job, big: boolean): string {
   const busy = isBusy(j);
   const rec = j.state === "recording";
   const pct = Math.round(progressOf(j) * 100);
-  const detail = rec ? `${t("录音中", "Recording")} ${fmt((j.elapsed ?? 0) * 1000)}` : jobDetail(j);
+  const detail = rec ? `${t("录音中", "Recording")} ${fmt(recordingMs(j))}` : jobDetail(j);
   return `
     <a class="task ${j.state} ${big ? "big" : ""}" href="${linkOf(j)}" data-id="${esc(j.id ?? "")}">
       <span class="task-ico">${statusIcon(j)}</span>

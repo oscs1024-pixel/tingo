@@ -74,6 +74,48 @@ def test_rename_speakers_then_clear(client, root):
     assert [s["name"] for s in d["speaker_list"]] == ["说话人1", "说话人2"]
 
 
+def test_assign_speaker_clips_and_merge(client, root):
+    folder = root / MID
+    original = Transcript(
+        "会议.wav",
+        9000,
+        [Sentence(s, i // 2 * 1000, i * 1000 + 1000, f"第{i}句。") for i, s in enumerate([4, 4, 2, 4])],
+        {4: "小王", 2: "小王"},
+    )
+    path = folder / "transcript.json"
+    original.save(path)
+    old_minutes = (folder / "纪要.md").read_bytes()
+    url = f"/api/meetings/{MID}"
+    before = client.get(url).json()
+    assert [turn["color"] for turn in before["turns"]] == [0, 1, 0]
+    assert [c["index"] for c in before["turns"][0]["clips"]] == [0, 1]
+    base = {"revision": before["transcript_revision"], "source_id": 4}
+    assign = f"{url}/speakers/assign"
+    for indices in ([], [0, 2], [1, -1], [98]):
+        assert client.put(assign, json={**base, "indices": indices, "target_id": 2}).status_code == 400
+    for invalid in ({"new_name": " "}, {"new_name": "小王"}, {"target_id": 4}, {"target_id": 9}):
+        assert client.put(assign, json={**base, "indices": [1], **invalid}).status_code == 400
+    assert Transcript.load(path) == original
+    selection = {**base, "indices": [0], "new_name": " 小林 "}
+    split = client.put(assign, json=selection).json()
+    assert split["speakers"] == ["小林", "小王", "小王"]
+    assert [s["id"] for s in split["speaker_list"]] == [0, 4, 2]
+    assert client.put(assign, json=selection).status_code == 409
+    stale = {"revision": base["revision"], "names": ["张总", "李总"]}
+    assert client.put(f"{url}/speakers", json=stale).status_code == 409
+    merged = {"revision": split["transcript_revision"], "source_id": 4, "indices": [1, 3], "target_id": 2}
+    assert client.put(assign, json=merged).json()["speakers"] == ["小林", "小王"]
+    saved = Transcript.load(path)
+    assert saved.speaker_names == {0: "小林", 2: "小王"}
+    for sentence, changed in zip(original.sentences, [0, 2, 2, 2]):
+        sentence.speaker = changed
+    assert saved.sentences == original.sentences
+    assert saved.duration_ms == original.duration_ms
+    assert "说话人 2 位" in (folder / "转写.md").read_text()
+    assert (folder / "纪要.md").read_bytes() == old_minutes
+    assert client.get(url).json()["turns"][1]["text"] == "第1句。第2句。第3句。"
+
+
 def test_summarize_job_streams_and_saves(client, root, monkeypatch):
     monkeypatch.setenv("TINGO_LLM_API_KEY", "x")
 

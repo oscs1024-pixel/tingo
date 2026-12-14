@@ -3,7 +3,7 @@
 //! 用在两处：会议列表里手动选几场合并（一场会被打断后录成了几段）；「接着录」结束时把新录的一段接到原来那场后面。
 //! 这里只建新的会议文件夹，不动原来的——新会议完整建好以后，由调用方把原来的几场移到「已删除会议」。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -23,7 +23,7 @@ pub struct Part {
 /// 按先后顺序把几段转写拼成一份：后一段的时间戳接在前一段录音的末尾。
 ///
 /// 说话人：区分说话人用的声纹只在转写当时有，事后没法判断两段里的"说话人1"是不是同一个人，所以各段分开编号
-/// （第二段的说话人接着第一段往后排）。只有改过名、名字又相同的才算同一个人——那是用户自己认出来的。
+/// （第二段的说话人接着第一段往后排）。只按用户填写且各段内都没有重名的名字合并。
 pub fn stitch(parts: &[Part], source: &Path) -> Transcript {
     let mut out = Transcript {
         source: source.to_string_lossy().into_owned(),
@@ -31,13 +31,23 @@ pub fn stitch(parts: &[Part], source: &Path) -> Transcript {
     };
     let mut next = 0; // 下一个没用过的说话人编号
     let mut named: BTreeMap<String, usize> = BTreeMap::new(); // 改过名的说话人：名字 → 合并后的编号
+    // 一段里两个人都叫“小王”，续录时不能把他们合成一个人，也不能猜后面的“小王”是哪一位。
+    let mut ambiguous = BTreeSet::new();
+    for part in parts {
+        let mut seen = BTreeSet::new();
+        for name in part.transcript.speaker_names.values().map(|s| s.trim()) {
+            if !seen.insert(name) {
+                ambiguous.insert(name);
+            }
+        }
+    }
     let mut offset = 0;
     for part in parts {
         let tr = &part.transcript;
         let mut renumber = BTreeMap::new();
         for spk in tr.speakers_in_order() {
             let name = tr.speaker_names.get(&spk).map(|n| n.trim()).filter(|n| !n.is_empty());
-            let merged = match name.and_then(|n| named.get(n).copied()) {
+            let merged = match name.filter(|n| !ambiguous.contains(n)).and_then(|n| named.get(n).copied()) {
                 Some(known) => known,
                 None => {
                     let fresh = next;
@@ -138,9 +148,9 @@ fn build(
     for (i, dir) in sources.iter().enumerate() {
         stage(tr(&format!("读取录音 {}/{total}", i + 1), &format!("Reading recording {}/{total}", i + 1)).to_string());
         // 刚录完、要接着合并的那一段：合成录音时留下的 mixed.wav 直接用，不用把刚压好的 m4a 再解回来（少一次有损编码）
-        // 已经有 录音.* 才说明 mixed.wav 写完整了（合成录音是先写完 mixed.wav 再压缩）
+        // 只有压好的 m4a 才能证明 mixed.wav 已完整。恢复出来的 录音.wav 旁可能还有未写完的旧混音。
         let prepared = dir.join(MIXED_WAV);
-        let audio = meetings::find_audio(dir).map(|a| if audio::is_wav16(&prepared) { prepared } else { a });
+        let audio = meetings::find_audio(dir).map(|a| if a.ends_with(AUDIO) && audio::is_wav16(&prepared) { prepared } else { a });
         let audio = audio.ok_or_else(|| {
             let name = meetings::summary(dir).title;
             tr(
@@ -244,6 +254,18 @@ mod tests {
         assert_eq!(out.sentences.iter().map(|s| s.speaker).collect::<Vec<_>>(), [0, 1, 2]);
         assert_eq!(out.name_of(2), "说话人3");
         assert!(out.speaker_names.is_empty());
+    }
+
+    #[test]
+    fn stitch_keeps_namesakes_distinct_when_a_recording_continues() {
+        let first = transcript(&[(0, "小王"), (1, " 小王 ")], vec![sentence(0, 0, "甲"), sentence(1, 1000, "乙")]);
+        let second = transcript(&[(0, "小王")], vec![sentence(0, 0, "丙")]);
+        let out = stitch(
+            &[Part { transcript: first, duration_ms: 2000 }, Part { transcript: second, duration_ms: 1000 }],
+            Path::new("录音.m4a"),
+        );
+        assert_eq!(out.speakers_in_order(), [0, 1, 2]);
+        assert_eq!(out.turns().len(), 3);
     }
 
     #[test]
@@ -363,6 +385,19 @@ mod tests {
         merge_with(&[a, b], &dest, "周会", &decode, &copy, |_| {}).unwrap();
         assert_eq!(audio::read_wav16k(&dest.join(AUDIO)).unwrap().len(), SR * 2);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovered_recording_takes_priority_over_incomplete_mix() {
+        let root = scratch("recovered");
+        let a = meeting(&root, "2026-11-12_1400_周会", 2, 0.25, None);
+        write_wav16(&a.join(MIXED_WAV), &vec![0.1; SR]).unwrap();
+        let b = meeting(&root, "2026-11-12_1420_续录", 1, 0.5, None);
+        let dest = root.join("合并");
+        merge_with(&[a, b], &dest, "周会", &no_decode, &copy, |_| {}).unwrap();
+        assert_eq!(audio::read_wav16k(&dest.join(AUDIO)).unwrap().len(), SR * 3);
+        assert_eq!(meetings::summary(&dest).duration, "00:03");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -235,6 +235,7 @@ impl Recorder {
 #[cfg(not(windows))]
 fn spawn_helper(bin: &Path, dir: &Path, system: bool, mic: bool) -> Result<(Child, BufReader<ChildStdout>), String> {
     let mut cmd = Command::new(bin);
+    cmd.env("TINGO_RECORDER_PARENT_PID", std::process::id().to_string());
     cmd.arg(dir);
     if !mic {
         cmd.arg("--no-mic");
@@ -549,26 +550,142 @@ fn mix(dir: &Path, dest: &Path, keep_wav: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// iOS 启动时恢复上次被中断、尚未合成的麦克风录音。
-pub fn recover_interrupted(root: &Path) {
-    let Ok(entries) = std::fs::read_dir(root) else { return };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        // 仅处理 iOS 的单麦克风录音；已有正式音频时不重复恢复。
-        if !dir.is_dir() || dir.join("system.wav").exists()
-            || crate::meetings::find_audio(&dir).is_some()
-        {
-            continue;
-        }
-        let source = dir.join("mic.wav");
-        if !source.is_file() { continue; }
-        match crate::audio::recover_wav(&source, &dir.join("录音.wav")) {
-            Ok(()) => {
-                eprintln!("已恢复中断的录音：{}", dir.display());
-                // 做个记号，界面据此提示「接着录」；记不上不影响恢复
-                let _ = crate::meetings::mark_interrupted(&dir);
+/// 中断时可能还没回填文件头。按落盘长度每次混合 15 秒，两边各留一秒
+/// 给回声抑制的保持和提前量，三小时会议也不需要把两条原始音轨全装进内存。
+fn recover_mix(system: &Path, mic: &Path, out: &Path) -> std::io::Result<()> {
+    use crate::audio::GrowingWav;
+    let (mut system, mut mic) = (GrowingWav::new(system), GrowingWav::new(mic));
+    let duration = system.seconds().max(mic.seconds());
+    let frames = (duration * SR as f64).round() as usize;
+    if frames == 0 || frames > (u32::MAX as usize - 36) / 2 {
+        return Err(std::io::Error::other("Invalid recording length"));
+    }
+    let mut writer = crate::track::TrackWriter::create(out)?;
+    const STEP: usize = 15 * SR;
+    for start in (0..frames).step_by(STEP) {
+        let end = (start + STEP).min(frames);
+        let from = start.saturating_sub(SR);
+        let to = (end + SR).min(frames);
+        let read = |src: &mut GrowingWav| -> std::io::Result<Vec<f32>> {
+            let stop = (to as f64 / SR as f64).min(src.seconds());
+            let expected = ((stop * SR as f64).round() as usize).saturating_sub(from);
+            let mut samples = src.read(from as f64 / SR as f64, stop);
+            if samples.len().abs_diff(expected) > 1 {
+                return Err(std::io::Error::other("Could not read the full recording"));
             }
-            Err(e) => eprintln!("恢复录音失败（原文件保留）：{}: {e}", source.display()),
+            samples.resize(expected, 0.0);
+            Ok(samples)
+        };
+        let mixed = duck_mix_default(&read(&mut system)?, &read(&mut mic)?);
+        let window = mixed.get(start - from..end - from).ok_or_else(|| std::io::Error::other("Recording changed during recovery"))?;
+        writer.put(None, window)?;
+    }
+    writer.finish()
+}
+
+/// 原始轨道的字节数和修改时间。启动扫描和发布恢复结果时各核对一次，
+/// 其他窗口或录音组件还在追加时不能发布半截音频。
+type Tracks = [Option<(u64, std::time::SystemTime)>; 2];
+
+fn raw_tracks(dir: &Path) -> std::io::Result<Tracks> {
+    let stamp = |name: &str| match std::fs::symlink_metadata(dir.join(name)) {
+        Ok(m) if m.is_file() => Ok(Some((m.len(), m.modified()?))),
+        Ok(_) => Err(std::io::Error::other("Invalid recording track")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    Ok([stamp("system.wav")?, stamp("mic.wav")?])
+}
+
+pub(crate) struct Interrupted {
+    pub dir: PathBuf,
+    tracks: Tracks,
+}
+
+/// 同目录发布，目标已存在时必须失败。外置 exFAT 盘不支持硬链接，
+/// macOS / Windows 直接使用系统提供的排他移动操作。
+#[cfg(target_vendor = "apple")]
+fn publish_recovered(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(src.as_os_str().as_bytes())?;
+    let to = CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: 两个 C 字符串都在调用期间有效且以 NUL 终止。
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOTSUP) {
+        return std::fs::hard_link(src, dst);
+    }
+    Err(err)
+}
+
+#[cfg(windows)]
+fn publish_recovered(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use windows::{core::HSTRING, Win32::Storage::FileSystem::MoveFileW};
+    // SAFETY: 路径缓冲区在调用期间有效，MoveFileW 不替换同名目标。
+    unsafe { MoveFileW(&HSTRING::from(src.as_os_str()), &HSTRING::from(dst.as_os_str())) }
+        .map_err(std::io::Error::other)
+}
+
+#[cfg(not(any(target_vendor = "apple", windows)))]
+fn publish_recovered(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(src, dst)
+}
+
+impl Interrupted {
+    pub fn unchanged(&self) -> bool {
+        self.dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && raw_tracks(&self.dir).is_ok_and(|tracks| tracks == self.tracks)
+            && crate::meetings::find_audio(&self.dir).is_none()
+    }
+
+    pub fn recover(&self) -> std::io::Result<()> {
+        let dir = &self.dir;
+        let system = dir.join("system.wav");
+        let mic = dir.join("mic.wav");
+        let staging = dir.join(format!(".recover-{}-{}.part", std::process::id(), rand_suffix()));
+        let result = (|| {
+            if !self.unchanged() {
+                return Err(std::io::Error::other("Recording changed before recovery"));
+            }
+            match self.tracks {
+                [Some(_), Some(_)] => recover_mix(&system, &mic, &staging)?,
+                [Some(_), None] => crate::audio::recover_wav(&system, &staging)?,
+                _ => crate::audio::recover_wav(&mic, &staging)?,
+            }
+            if !self.unchanged() {
+                return Err(std::io::Error::other("Recording changed during recovery"));
+            }
+            // 发布完整文件且不覆盖并发产生的同名文件。失败时两条原始音轨都保留。
+            publish_recovered(&staging, &dir.join("录音.wav"))?;
+            let _ = crate::meetings::mark_interrupted(dir);
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(staging);
+        result
+    }
+}
+
+pub(crate) fn interrupted(root: &Path) -> Vec<Interrupted> {
+    let Ok(entries) = std::fs::read_dir(root) else { return vec![] };
+    entries.flatten().filter_map(|entry| {
+        if !entry.file_type().ok()?.is_dir() { return None; }
+        let dir = entry.path();
+        let tracks = raw_tracks(&dir).ok()?;
+        if !tracks.iter().flatten().any(|(len, _)| *len > 44) || crate::meetings::find_audio(&dir).is_some() {
+            return None;
+        }
+        Some(Interrupted { dir, tracks })
+    }).collect()
+}
+
+/// iOS 和备份工具同步恢复。桌面端在后台逐场处理，见 AppState::recover_recordings。
+pub fn recover_interrupted(root: &Path) {
+    for pending in interrupted(root) {
+        if let Err(e) = pending.recover() {
+            eprintln!("恢复录音失败（原文件保留）：{}: {e}", pending.dir.display());
         }
     }
 }
@@ -627,6 +744,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         // 恢复出来的会议带着"被中断过"的记号，界面据此提示接着录
         assert!(listed[0].interrupted);
+        assert_eq!(listed[0].duration, "00:01");
         let audio = crate::meetings::find_audio(&dir).unwrap();
         let recovered = std::fs::read(&audio).unwrap();
         assert_eq!(u32::from_le_bytes(recovered[40..44].try_into().unwrap()), 32000);
@@ -635,6 +753,69 @@ mod tests {
         assert_eq!(std::fs::read(&raw).unwrap(), bytes);
         recover_interrupted(&root);
         assert_eq!(std::fs::read(audio).unwrap(), recovered);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_desktop_tracks_recover_both_sources_and_the_longer_duration() {
+        let root = std::env::temp_dir().join(format!("tingo-recover-desktop-{}", rand_suffix()));
+        let dir = root.join("2026-11-04_1400_周会");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 系统声音先停，麦克风继续到下一段混音窗口。
+        let sys = dir.join("system.wav");
+        let mic = dir.join("mic.wav");
+        // macOS 录音组件写浮点 48kHz，强退时长度字段可能还是 0。
+        write_wav16(&sys, &[]).unwrap();
+        let mut bytes = std::fs::read(&sys).unwrap();
+        bytes[20..22].copy_from_slice(&3u16.to_le_bytes());
+        bytes[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&192_000u32.to_le_bytes());
+        bytes[32..34].copy_from_slice(&4u16.to_le_bytes());
+        bytes[34..36].copy_from_slice(&32u16.to_le_bytes());
+        bytes.extend(0.25f32.to_le_bytes().repeat(48_000 * 2));
+        std::fs::write(&sys, bytes).unwrap();
+        write_wav16(&mic, &vec![0.5; SR * 35]).unwrap();
+        let saved = [std::fs::read(&sys).unwrap(), std::fs::read(&mic).unwrap()];
+        recover_interrupted(&root);
+        let out = dir.join("录音.wav");
+        let mixed = read_wav16k(&out).unwrap();
+        assert_eq!(mixed.len(), SR * 35);
+        assert!((mixed[SR] - 0.25).abs() < 0.001);
+        assert!((mixed[SR * 32] - 0.5).abs() < 0.001);
+        assert_eq!(crate::meetings::summary(&dir).duration, "00:35");
+        assert_eq!(std::fs::read(&sys).unwrap(), saved[0]);
+        assert_eq!(std::fs::read(&mic).unwrap(), saved[1]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_rechecks_tracks_and_never_overwrites_a_completed_recording() {
+        let root = std::env::temp_dir().join(format!("tingo-recover-changing-{}", rand_suffix()));
+        let dir = root.join("2026-11-04_1400_周会");
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("system.wav");
+        let dest = dir.join("录音.wav");
+        write_wav16(&raw, &[0.1; 100]).unwrap();
+        let pending = interrupted(&root).pop().unwrap();
+        write_wav16(&raw, &[0.2; 200]).unwrap();
+        assert!(pending.recover().is_err());
+        assert!(!dest.exists());
+        let pending = interrupted(&root).pop().unwrap();
+        std::fs::write(&dest, b"finished").unwrap();
+        assert!(pending.recover().is_err());
+        assert!(publish_recovered(&raw, &dest).is_err());
+        assert!(raw.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"finished");
+        std::fs::remove_file(&dest).unwrap();
+        recover_interrupted(&root);
+        assert_eq!(read_wav16k(&dest).unwrap().len(), 200);
+        // 删除音频会把原始轨道和正式音频一起移走，残留的 mixed.wav 不能触发恢复。
+        write_wav16(&dir.join("mixed.wav"), &[0.1; 100]).unwrap();
+        for audio in crate::meetings::audio_files(&dir) {
+            std::fs::remove_file(audio).unwrap();
+        }
+        recover_interrupted(&root);
+        assert!(!dest.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -101,6 +101,12 @@ export async function poll(): Promise<void> {
       markLost(j.meeting, j.lost_s ?? 0);
       toast(t(`录音已接上，中间有 ${gap}没录到（详见会议文件夹里的录音日志）`, `Recording resumed — ${gap} wasn't captured (see the recording log in the meeting folder)`), true);
     }
+    // 录音恢复可能在首次轮询之前完成，照样刷新首页的「接着录」入口。
+    if (j.kind === "recover" && prev.state !== j.state && !isBusy(j)) {
+      changed = true;
+      if (j.state === "error") toast(t(`未能恢复「${jobTitle(j)}」的录音，原始音轨已保留`, `Couldn't recover “${jobTitle(j)}”. The original tracks were kept.`), true);
+      continue;
+    }
     if (prev.state === j.state || !(j.state === "done" || j.state === "error") || !isBusy(prev)) continue;
     changed = true;
     const here = S.detail?.id === j.meeting;
@@ -114,9 +120,8 @@ export async function poll(): Promise<void> {
     if (j.state === "done" && j.notice) toast(j.notice, /^(没能|Couldn't)/.test(j.notice));
   }
   if (changed) {
-    refreshMeetings();
     // 先拿到最新状态再重画首页：模型刚下完时首页已经按旧状态（"还没下载"）画过一次，不重画就会一直显示"下载模型"
-    refreshEnv().then(() => {
+    Promise.all([refreshMeetings(), refreshEnv()]).then(() => {
       if ((!location.hash || location.hash === "#/") && S.job.state === "idle") updateHome(S.job, IDLE, true);
     });
   }

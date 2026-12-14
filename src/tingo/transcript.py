@@ -52,9 +52,9 @@ class Transcript:
 
     def turns(self, en: bool = False) -> list[Turn]:
         turns: list[Turn] = []
-        for s in self.sentences:
+        for i, s in enumerate(self.sentences):
             name = self.name_of(s.speaker, en)
-            if turns and turns[-1].speaker == name:
+            if turns and self.sentences[i - 1].speaker == s.speaker:
                 last = turns[-1]
                 last.text += s.text
                 last.end_ms = s.end_ms
@@ -106,7 +106,11 @@ class Transcript:
 
     @classmethod
     def load(cls, path: Path) -> Transcript:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return cls.from_json(path.read_bytes())
+
+    @classmethod
+    def from_json(cls, raw: bytes) -> Transcript:
+        data = json.loads(raw)
         return cls(
             source=data["source"],
             duration_ms=data["duration_ms"],

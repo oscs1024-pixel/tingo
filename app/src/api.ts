@@ -44,6 +44,7 @@ export interface MeetingSummary {
 }
 
 export interface Turn {
+  clips?: { index: number; start_ms: number; end_ms: number; text: string }[];
   speaker: string;
   color: number;
   start_ms: number;
@@ -52,6 +53,8 @@ export interface Turn {
 }
 
 export interface SpeakerInfo {
+  /** 转写内的稳定编号，与按当前首次发言排序的 index 不同 */
+  id?: number;
   index: number;
   name: string;
   custom: boolean;
@@ -61,6 +64,7 @@ export interface MeetingDetail extends MeetingSummary {
   minutes: string;
   turns: Turn[];
   speaker_list: SpeakerInfo[];
+  transcript_revision?: string;
   audio: boolean;
   path: string;
   /** 录音中标记的重点时刻（毫秒） */
@@ -85,7 +89,7 @@ export interface Job {
   /** 任务编号（桌面版和新版 Python 后端都有；旧接口只有一个任务时为空） */
   id?: string;
   state: JobState;
-  kind?: "record" | "process" | "summarize" | "models" | "update" | "merge";
+  kind?: "record" | "process" | "summarize" | "models" | "update" | "merge" | "recover";
   meeting?: string;
   error?: string;
   minutes?: string;
@@ -94,6 +98,8 @@ export interface Job {
   /** 开始时间（Unix 秒） */
   started_at?: number;
   elapsed?: number;
+  /** 接着录时，前面已经保存的录音时长。elapsed 仅包括本段。 */
+  prior_ms?: number;
   model_loaded?: boolean;
   levels?: Record<string, number>;
   /** 边录边转最近几句；speaker 是录音中的临时编号（结束后整场重新区分说话人） */

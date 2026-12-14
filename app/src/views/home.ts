@@ -119,7 +119,7 @@ function idleForm(): string {
     ${
       cut
         ? `<div class="resume-note">
-            <span><b>${t("上次的录音被中断了", "Your last recording was cut off")}</b><small>${t(`「${esc(cut.title)}」${esc(cut.time)} 开始，中断前的内容已经保住`, `“${esc(cut.title)}”, started ${esc(cut.time)} — everything before the cut is safe`)}</small></span>
+            <span><b>${t("上次的录音被中断了", "Your last recording was cut off")}</b><small>${t(`「${esc(cut.title)}」${esc(cut.time)} 开始，已恢复录音 ${esc(cut.duration)}`, `“${esc(cut.title)}”, started ${esc(cut.time)}. Recording recovered ${esc(cut.duration)}`)}</small></span>
             <button class="btn primary" id="resumeGo">${t("接着录", "Continue")}</button>
             <button class="btn ghost" id="resumeNo" title="${t("不用了", "Dismiss")}">×</button>
           </div>`

@@ -27,6 +27,10 @@ pub const AUDIO_EXTS: [&str; 10] = [
 static FOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})_(.+)$").unwrap());
 
+pub(crate) fn is_meeting_folder(name: &str) -> bool {
+    FOLDER.is_match(name)
+}
+
 pub fn default_root() -> PathBuf {
     if let Some(p) = crate::config::env_var("ROOT") {
         return PathBuf::from(p);
@@ -65,8 +69,23 @@ pub fn new_folder(root: &Path, title: &str, when: NaiveDateTime) -> PathBuf {
 }
 
 pub fn save_transcript(tr: &Transcript, dir: &Path) -> std::io::Result<()> {
-    tr.save(&dir.join(TRANSCRIPT_JSON))?;
-    std::fs::write(dir.join(TRANSCRIPT_MD), tr.to_markdown())
+    // 改说话人时也会保存整份转写。两份文件先写好，再逐个原子替换，以 JSON 为准。
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
+    let key = format!("{}.{}", std::process::id(), NEXT_SAVE.fetch_add(1, Ordering::Relaxed));
+    let json = dir.join(format!(".{TRANSCRIPT_JSON}.{key}.tmp"));
+    let markdown = dir.join(format!(".{TRANSCRIPT_MD}.{key}.tmp"));
+    let result = (|| {
+        tr.save(&json)?;
+        std::fs::write(&markdown, tr.to_markdown())?;
+        std::fs::rename(&markdown, dir.join(TRANSCRIPT_MD))?;
+        std::fs::rename(&json, dir.join(TRANSCRIPT_JSON))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(json);
+        let _ = std::fs::remove_file(markdown);
+    }
+    result
 }
 
 pub fn find_audio(dir: &Path) -> Option<PathBuf> {
@@ -466,6 +485,26 @@ pub fn restore_deleted(root: &Path, batch: &str, id: &str) -> std::io::Result<Pa
     Ok(dest)
 }
 
+/// 中断后恢复的 WAV 和刚接好的会议可能还没有转写。只读 WAV 文件头和文件大小
+/// 或合并时按采样数记下的各段长度，不为显示时长解码整场录音。
+pub(crate) fn recording_ms(dir: &Path, transcript: Option<&Transcript>) -> Option<u64> {
+    if let Some(path) = find_audio(dir) {
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
+            let seconds = crate::audio::GrowingWav::new(path).seconds();
+            if seconds > 0.0 { return Some((seconds * 1000.0) as u64); }
+        }
+        // 老转写可能只记下最后一段，合并时的采样数更可靠。
+        if let Some(ms) = merged_ms(dir) { return Some(ms); }
+    }
+    transcript.map(|tr| tr.duration_ms)
+}
+
+fn merged_ms(dir: &Path) -> Option<u64> {
+    let meta: Value = serde_json::from_slice(&std::fs::read(dir.join(META)).ok()?).ok()?;
+    let last = meta["merged_from"].as_array()?.last()?;
+    last["start_ms"].as_u64()?.checked_add(last["duration_ms"].as_u64()?).filter(|&ms| ms > 0)
+}
+
 pub fn summary(dir: &Path) -> Summary {
     let name = dir
         .file_name()
@@ -492,10 +531,7 @@ pub fn summary(dir: &Path) -> Summary {
         summary: one_liner(&crate::terms::strip(&minutes)),
         has_minutes: !minutes.is_empty(),
         has_transcript: tr.is_some(),
-        duration: tr
-            .as_ref()
-            .map(|t| fmt_ts(t.duration_ms))
-            .unwrap_or_default(),
+        duration: recording_ms(dir, tr.as_ref()).map(fmt_ts).unwrap_or_default(),
         speakers: tr
             .as_ref()
             .map(|t| {
@@ -565,6 +601,26 @@ pub use crate::platform::free_bytes;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_prefers_full_recording_over_transcript_of_last_part() {
+        let dir = std::env::temp_dir().join(format!("tingo-duration-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = Transcript { duration_ms: 5_400_000, ..Default::default() };
+        save_transcript(&part, &dir).unwrap();
+        assert_eq!(summary(&dir).duration, "1:30:00");
+        std::fs::write(dir.join(AUDIO), b"m4a").unwrap();
+        std::fs::write(dir.join(META), r#"{"merged_from":[{"start_ms":0,"duration_ms":7200000},{"start_ms":7200000,"duration_ms":5400000}]}"#).unwrap();
+        assert_eq!(summary(&dir).duration, "3:30:00");
+        std::fs::remove_file(dir.join(AUDIO)).unwrap();
+        std::fs::remove_file(dir.join(META)).unwrap();
+        let wav = dir.join("录音.wav");
+        crate::record::write_wav16(&wav, &[]).unwrap();
+        // 稀疏文件模拟恢复出来的 WAV，文件头还没回填长度。
+        std::fs::OpenOptions::new().write(true).open(&wav).unwrap().set_len(44 + 12_600 * 32_000).unwrap();
+        assert_eq!(summary(&dir).duration, "3:30:00");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn trash_restore_preserves_collision_and_rejects_escape() {

@@ -7,7 +7,7 @@ import { api, isIOS, type Job } from "../api";
 import { $, $$, $maybe, color, errorMessage, esc, fmt, ICON, main, toast } from "../dom";
 import { speakerName, t } from "../i18n";
 import { haptic } from "../motion";
-import { S } from "../state";
+import { recordingMs, S } from "../state";
 import { renderMarkdown } from "../markdown";
 
 interface Line {
@@ -67,7 +67,11 @@ export const isRecordingPage = (): boolean => !!$maybe("#recWork");
 export function renderRecording(job: Job): void {
   state = { job: job.id ?? "", lines: [], rev: 0, marks: [], legacy: false, fetching: false, lastFetch: 0, following: true, seen: 0, autoScrollUntil: 0, tab: "lines", notesV: 0 };
   const started = job.started_at ? new Date(job.started_at * 1000) : new Date(Date.now() - (job.elapsed ?? 0) * 1000);
-  const mod = navigator.platform.startsWith("Mac") ? "⌘" : "Ctrl+";
+  const mac = navigator.platform.startsWith("Mac");
+  const mod = mac ? "⌘" : "Ctrl+";
+  const closeHint = mac
+    ? t("关窗不会结束录音，点程序坞里的 Tingo 返回", "Closing the window won’t stop recording. Return via the Dock.")
+    : t("关窗不会结束录音，点任务栏里的 Tingo 返回", "Closing the window won’t stop recording. Return via the taskbar.");
   main().innerHTML = `
     <div class="page rec-page" id="recWork">
       <header class="rec-bar">
@@ -89,6 +93,7 @@ export function renderRecording(job: Job): void {
             <button class="on" data-v="lines">${t("实时转写", "Transcript")}</button>
             <button data-v="notes">${t("实时纪要", "Live minutes")}<i class="rec-tab-dot" id="recNotesDot" hidden></i></button>
           </div>
+          ${!isIOS() && "__TAURI_INTERNALS__" in window ? `<small class="rec-close-hint">${closeHint}</small>` : ""}
         </div>
       </header>
       <p class="rec-note" id="recNote"></p>
@@ -219,7 +224,7 @@ function scrollToEnd(smooth = false): void {
 
 export function updateRecording(job: Job): void {
   if (!state || state.job !== (job.id ?? "")) renderRecording(job);
-  $("#timer").textContent = fmt((job.elapsed ?? 0) * 1000);
+  $("#timer").textContent = fmt(recordingMs(job));
   // 录音暂时停着：麦克风被来电或别的 App 占用，或者 App 被系统挂起过。录音组件会自己接着录
   const paused = job.paused_s !== undefined;
   $("#recWork").classList.toggle("paused", paused);
@@ -253,7 +258,9 @@ export function updateRecording(job: Job): void {
       : job.model_loaded === false
         ? t("正在准备识别模型…", "Preparing the speech model…")
         : continued
-          ? t(`接着「${continued}」录，结束后自动接成一场`, `Continuing “${continued}” — joined into one meeting when you stop`)
+          ? job.prior_ms !== undefined
+            ? t(`接着「${continued}」录，已计入前段 ${fmt(job.prior_ms)}，转写时间从本段开始算`, `Continuing “${continued}”. The timer includes the previous ${fmt(job.prior_ms)}. Transcript times start with this part.`)
+            : t(`接着「${continued}」录，当前仅计本段时长，结束后自动合并`, `Continuing “${continued}”. The timer shows this part only. Both parts will be joined when you stop.`)
           : "");
   note.hidden = !note.textContent;
   if (state!.legacy) return setLines(job.live ?? [], true);

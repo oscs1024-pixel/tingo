@@ -69,7 +69,11 @@ Search the meeting list and Tingo looks through every transcript, lists the matc
 
 Transcription happens while you record, so the full transcript is ready seconds after you stop. Speakers are separated by voice. Instead of renaming them one by one, let the AI guess who's who from how people address each other and introduce themselves; every guess comes with its evidence. Names you've already entered are kept, and you can save and regenerate the minutes in one step.
 
-Forgot to stop? Recording ends by itself when the meeting app quits or after 10 minutes of silence (adjustable), and the silent tail is trimmed. Click any sentence to play from there; the current sentence is highlighted during playback.
+Click a timestamp to play the recording from that point. The current passage is highlighted as you listen.
+
+If a line is attributed to the wrong person, open **Transcript** and click **Assign speaker** beside the passage. Listen to each clip, select the sentences to correct and choose an existing speaker or add a new one. If one person has two labels, merge all their clips under one name. Saving updates the transcript. Regenerate the minutes to include your changes.
+
+On desktop, recording continues when you close the window. Click Tingo in the Mac Dock or the Windows taskbar to return. Quitting Tingo stops recording. Tingo can also stop when the meeting app quits or after 10 minutes of silence (adjustable), trimming the silent tail.
 
 <p align="center"><img src="docs/screenshots/en/transcript.png" width="820" alt="Transcript with speakers"></p>
 
@@ -95,7 +99,7 @@ Regenerating or editing the minutes keeps the previous version, and a failed gen
 - **Tags and archive**: tag meetings by project or type and filter by tag; archive finished ones (they stay searchable).
 - **Bulk actions**: select several meetings to tag, archive or delete them at once.
 - **Rename** any meeting without touching its folder.
-- **Continue and merge**: keep recording onto a meeting that was cut short, and the parts are joined into one meeting with one set of minutes; or select several meetings and merge them.
+- **Continue and merge**. On startup, the desktop app tries to recover audio saved before an interruption. Click **Continue** to include the previous duration in the timer when available. Tingo joins the parts when you stop. You can also select separate recordings in the meeting list and merge them.
 - **Undoable deletes**: deleting a meeting or only its recording moves it to the Trash.
 - **Storage**: see what takes space and remove recordings older than N days (optionally only archived ones) while keeping transcripts and minutes.
 
@@ -237,7 +241,7 @@ The desktop app is macOS-only (Apple silicon) for now. The command-line version 
 ## Known limitations
 
 - The desktop app is macOS-only (Apple silicon); recording system audio needs macOS 15+. The command line records only the microphone on Linux.
-- When people talk over each other or have similar voices, speakers may be mixed up; rename them on the meeting page and regenerate the minutes.
+- Overlapping or similar voices can confuse speaker detection. Correct individual lines in **Transcript** and regenerate the minutes.
 - With speakers, echo handling ducks the microphone rather than truly cancelling echo, so a word or two may be misrecognized at speaker changes.
 
 ## Roadmap

@@ -77,15 +77,15 @@ impl Transcript {
     /// 同一说话人连续的句子合成一段发言。
     pub fn turns(&self) -> Vec<Turn> {
         let mut turns: Vec<Turn> = Vec::new();
-        for s in &self.sentences {
-            let name = self.name_of(s.speaker);
+        for (i, s) in self.sentences.iter().enumerate() {
+            // 同名的人仍可能是两个人，只有显式合并才改变归属。
             match turns.last_mut() {
-                Some(t) if t.speaker == name => {
+                Some(t) if self.sentences[i - 1].speaker == s.speaker => {
                     t.text.push_str(&s.text);
                     t.end_ms = s.end_ms;
                 }
                 _ => turns.push(Turn {
-                    speaker: name,
+                    speaker: self.name_of(s.speaker),
                     start_ms: s.start_ms,
                     end_ms: s.end_ms,
                     text: s.text.clone(),
@@ -99,15 +99,19 @@ impl Transcript {
     /// 每段有自己的开始时间（点了从那里播放）。在句末（。！？）切：攒到约 120 字，或者停顿 3 秒以上且已有 40 字；
     /// 一直没有句末标点时到 240 字硬切。喂给大模型的文字仍然用 `turns`
     pub fn paragraphs(&self) -> Vec<Turn> {
+        self.indexed_paragraphs().into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// 保留原始句子下标。时间戳可能重复，不能用来定位要改的句子。
+    pub(crate) fn indexed_paragraphs(&self) -> Vec<(std::ops::Range<usize>, Turn)> {
         const TARGET: usize = 120;
         const MIN_FOR_PAUSE: usize = 40;
         const HARD: usize = 240;
         const PAUSE_MS: u64 = 3000;
-        let mut out: Vec<Turn> = Vec::new();
-        for s in &self.sentences {
-            let name = self.name_of(s.speaker);
+        let mut out: Vec<(std::ops::Range<usize>, Turn)> = Vec::new();
+        for (i, s) in self.sentences.iter().enumerate() {
             let split = match out.last() {
-                Some(t) if t.speaker == name => {
+                Some((_, t)) if self.sentences[i - 1].speaker == s.speaker => {
                     let n = t.text.chars().count();
                     let ended = t.text.trim_end().ends_with(['。', '！', '？', '!', '?', '…', '.']);
                     let pause = s.start_ms.saturating_sub(t.end_ms) >= PAUSE_MS;
@@ -116,8 +120,14 @@ impl Transcript {
                 _ => true,
             };
             if split {
-                out.push(Turn { speaker: name, start_ms: s.start_ms, end_ms: s.end_ms, text: s.text.clone() });
-            } else if let Some(t) = out.last_mut() {
+                out.push((i..i + 1, Turn {
+                    speaker: self.name_of(s.speaker),
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms,
+                    text: s.text.clone(),
+                }));
+            } else if let Some((range, t)) = out.last_mut() {
+                range.end = i + 1;
                 t.text.push_str(&s.text);
                 t.end_ms = s.end_ms;
             }

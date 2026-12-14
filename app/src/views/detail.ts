@@ -13,6 +13,7 @@ import { poll } from "../poll";
 import { refreshMeetings } from "../sidebar";
 import { isBusy, jobOf, minutesProgress, progressOf, S, sectionLabels } from "../state";
 import { speakerName, t } from "../i18n";
+import { assignSpeaker, speakerLabel } from "./speaker-clips";
 import { dismissJob } from "../tasks";
 import { cancelLocalMinutes, localMinutes, usesLocalMinutes } from "../local-minutes";
 import { markedIndexes } from "./recording";
@@ -58,6 +59,7 @@ async function guessSpeakers(): Promise<void> {
   const timer = window.setInterval(() => updateSpeakerGuess(d.id), 1000);
   try {
     const result = await api<{ suggestions: SpeakerSuggestion[] }>(meetingPath(d.id, "/speakers/guess"), { method: "POST" });
+    if (speakerGuesses.get(d.id) !== guess) return; // 修改片段后，说话人编号顺序可能已经变了
     guess.suggestions = result.suggestions;
     // 不打断其他会议或正在编辑的弹窗；结果保留在这场会议的按钮里。
     if (isCurrentMeeting(d.id) && $("#modal").hidden && result.suggestions.length) renameSpeakers(result.suggestions);
@@ -139,7 +141,7 @@ export async function renderDetail(id: string, keepTab = false, at?: number): Pr
           d.speaker_list.length
             ? `<span class="sep"></span>
           <span class="speakers">${d.speaker_list
-            .map((s) => `<span class="chip"><span class="dot" style="background:${color(s.index)}"></span>${esc(speakerName(s.name))}</span>`)
+            .map((s) => `<span class="chip"><span class="dot" style="background:${color(s.index)}"></span>${esc(speakerLabel(d, s))}</span>`)
             .join("")}
           <span class="speaker-actions"><button class="btn" id="aRename">${ICON.people}${t("改名", "Rename")}</button><button class="btn" id="aGuess">${ICON.spark}${t("让 AI 根据对话猜名字", "Let AI guess names from the conversation")}</button></span><span id="speakerGuessStatus" class="speaker-guess-status" hidden></span></span>`
             : ""
@@ -249,17 +251,33 @@ function drawPane(): void {
     const markedSet = markedIndexes(d.turns.map((tn) => tn.start_ms), marks);
     const marked = (i: number) => markedSet.has(i);
     // 一个人连着说很久时，引擎会切成几段（每段能点着从那里播放）；后面几段不再重复头像和名字，只留时间
-    const sameSpeaker = (i: number) => i > 0 && d.turns[i - 1].speaker === d.turns[i].speaker;
+    const sameSpeaker = (i: number) => i > 0 && d.turns[i - 1].color === d.turns[i].color;
+    const canAssign = d.transcript_revision && !jobOf(d.id);
     pane.innerHTML = (marks.length ? `<div class="marks-note">${MARK_FLAG}${t(`录音时标记了 ${marks.length} 处重点`, `${marks.length} moments marked while recording`)}</div>` : "") + d.turns
       .map(
         (tn, i) => `
       <div class="turn ${marked(i) ? "marked" : ""} ${sameSpeaker(i) ? "cont" : ""}" data-i="${i}" data-ms="${tn.start_ms}">
         <span class="av" style="background:${color(tn.color)}">${esc(initial(tn.speaker))}</span>
-        <div><div class="who">${sameSpeaker(i) ? "" : esc(speakerName(tn.speaker))}<button class="ts" data-ms="${tn.start_ms}">${esc(tn.ts)}</button>${marked(i) ? `<span class="turn-flag" title="${t("录音时标记的重点", "Marked while recording")}">${MARK_FLAG}</span>` : ""}</div><div class="text">${esc(tn.text)}</div></div>
+        <div><div class="who">${sameSpeaker(i) ? "" : esc(speakerLabel(d, d.speaker_list[tn.color]))}<button class="ts" data-ms="${tn.start_ms}">${esc(tn.ts)}</button>${marked(i) ? `<span class="turn-flag" title="${t("录音时标记的重点", "Marked while recording")}">${MARK_FLAG}</span>` : ""}
+          ${canAssign && tn.clips?.length ? `<button class="clip-edit" data-assign="${i}">${t("标记说话人", "Assign speaker")}</button>` : ""}
+        </div><div class="text">${esc(tn.text)}</div></div>
       </div>`,
       )
       .join("");
   }
+  $$<HTMLButtonElement>("[data-assign]", pane).forEach(button => {
+    button.onclick = () => {
+      audioEl?.pause();
+      assignSpeaker(d, d.turns[Number(button.dataset.assign)], ms => {
+        speakerGuesses.delete(d.id);
+        if (isCurrentMeeting(d.id)) {
+          void renderDetail(d.id, true, ms);
+          toast(t("已更新说话人", "Speakers updated"));
+        }
+        void refreshMeetings();
+      });
+    };
+  });
   $$<HTMLButtonElement>(".ts", pane).forEach(
     (b) =>
       (b.onclick = (e) => {
@@ -820,7 +838,7 @@ function renameSpeakers(suggestions: SpeakerSuggestion[] = []): void {
     ${d.speaker_list
       .map(
         (s) =>
-          `<div class="sp-row"><span class="av" style="background:${color(s.index)}">${esc(initial(s.name))}</span><input class="input" data-i="${s.index}" value="${s.custom ? esc(s.name) : ""}" placeholder="${esc(t(`说话人${s.index + 1}`, `Speaker ${s.index + 1}`))}"></div>`,
+          `<div class="sp-row"><span class="av" style="background:${color(s.index)}">${esc(initial(s.name))}</span><input class="input" data-i="${s.index}" value="${s.custom ? esc(s.name) : ""}" placeholder="${esc(speakerName(`说话人${(s.id ?? s.index) + 1}`))}"></div>`,
       )
       .join("")}
     ${suggestions.length ? `<p class="hint">${t("AI 猜测仅供参考，已命名的说话人保持原名。请核对后保存。", "AI suggestions may be inaccurate. Existing names are preserved. Review before saving.")}</p>` : ""}
@@ -828,7 +846,7 @@ function renameSpeakers(suggestions: SpeakerSuggestion[] = []): void {
   const save = async (regen: boolean) => {
     const names = $$<HTMLInputElement>("#modalBody input").map((x) => x.value.trim());
     try {
-      S.detail = await api<MeetingDetail>(meetingPath(d.id, "/speakers"), { method: "PUT", json: { names } });
+      S.detail = await api<MeetingDetail>(meetingPath(d.id, "/speakers"), { method: "PUT", json: { names, revision: d.transcript_revision } });
       if (speakerGuesses.get(d.id)?.elapsed !== undefined) speakerGuesses.delete(d.id);
       closeModal();
       await renderDetail(d.id, true);
