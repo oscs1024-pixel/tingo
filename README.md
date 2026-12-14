@@ -12,9 +12,16 @@
   <a href="README.zh-CN.md"><img src="https://img.shields.io/badge/README-%E4%B8%AD%E6%96%87-555" alt="中文"></a>
 </p>
 
-<p align="center"><img src="docs/screenshots/en/demo.gif" width="880" alt="Demo: search across meetings, jump to the original words, expand fishbone quotes, watch the minutes being written"></p>
+<p align="center">
+  <a href="https://tancheng33.github.io/tingo/assets/tingo.mp4">
+    <img src="docs/assets/tingo-film.jpg" width="880" alt="One proposal, two voices, three drafts. Watch the Tingo film."><br>
+    <b>▶ Watch the 20-second Tingo film (Chinese)</b>
+  </a>
+</p>
 
 Tingo records the audio of Zoom, Teams, Google Meet, Tencent Meeting or Feishu calls together with your microphone, transcribes it **on your Mac**, tells the speakers apart, and has the LLM of your choice write structured minutes: topics, decisions, action items with owners and due dates, and risks. When the meeting discussed *why* something happened, it also draws a **fishbone diagram whose every branch is bound to the original quotes**.
+
+<p align="center"><img src="docs/screenshots/en/demo.gif" width="880" alt="Demo: search across meetings, jump to the original words, expand fishbone quotes, watch the minutes being written"></p>
 
 - **Audio never leaves your Mac.** Speech recognition and speaker diarization run locally; nothing is uploaded. Minutes can be written by OpenAI, Claude, Gemini, DeepSeek, Qwen, Kimi or any OpenAI-compatible API, or by a local Ollama model, fully offline.
 - **Multilingual.** English, Chinese, Japanese, Korean and Cantonese are recognized with SenseVoice, even when they're mixed in one meeting. For Chinese meetings, FunASR's Paraformer handles punctuation, numbers and names far better than English-first stacks. Relative dates ("next Wednesday", "end of month") are resolved against the meeting date.

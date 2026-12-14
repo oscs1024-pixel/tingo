@@ -12,9 +12,16 @@
   <a href="README.md"><img src="https://img.shields.io/badge/README-English-555" alt="English"></a>
 </p>
 
-<p align="center"><img src="docs/screenshots/zh/demo.gif" width="880" alt="演示：跨会议搜索、点回原话、鱼骨图展开引用、看着纪要一节一节写出来"></p>
+<p align="center">
+  <a href="https://tancheng33.github.io/tingo/assets/tingo.mp4">
+    <img src="docs/assets/tingo-film.jpg" width="880" alt="一个提议，两种声音，三版方案。点击播放 Tingo 宣传片。"><br>
+    <b>▶ 播放 20 秒宣传片《开过的会，都听过。》</b>
+  </a>
+</p>
 
 录下腾讯会议、飞书、Zoom 里的声音和你自己的麦克风，在你的电脑上转成文字、分清谁说了什么，再交给你自己选的大模型整理成纪要：议题、决议、带负责人和截止日期的待办、风险，讨论了"为什么"时还会画一张**每个分支都绑着原话的鱼骨图**。
+
+<p align="center"><img src="docs/screenshots/zh/demo.gif" width="880" alt="演示：跨会议搜索、点回原话、鱼骨图展开引用、看着纪要一节一节写出来"></p>
 
 - **录音不出本机**：识别、区分说话人都在本地完成，不上传录音。纪要可以用 DeepSeek、通义千问这类接口，也可以用本地 Ollama，全程断网。
 - **为中文会议做的**：阿里达摩院 FunASR 的中文识别模型，中文标点、数字、人名都比通用的英文方案好；时间说法（"下周三""月底"）按会议日期换算成具体日子。
