@@ -555,7 +555,9 @@ fn mix(dir: &Path, dest: &Path, keep_wav: bool) -> Result<(), String> {
 fn recover_mix(system: &Path, mic: &Path, out: &Path) -> std::io::Result<()> {
     use crate::audio::GrowingWav;
     let (mut system, mut mic) = (GrowingWav::new(system), GrowingWav::new(mic));
-    let duration = system.seconds().max(mic.seconds());
+    // 非空轨道无法读取时不能发布只有一路声音的成品，否则原始轨道会被当作可清理的残留。
+    let (system_s, mic_s) = (system.try_seconds()?, mic.try_seconds()?);
+    let duration = system_s.max(mic_s);
     let frames = (duration * SR as f64).round() as usize;
     if frames == 0 || frames > (u32::MAX as usize - 36) / 2 {
         return Err(std::io::Error::other("Invalid recording length"));
@@ -566,8 +568,8 @@ fn recover_mix(system: &Path, mic: &Path, out: &Path) -> std::io::Result<()> {
         let end = (start + STEP).min(frames);
         let from = start.saturating_sub(SR);
         let to = (end + SR).min(frames);
-        let read = |src: &mut GrowingWav| -> std::io::Result<Vec<f32>> {
-            let stop = (to as f64 / SR as f64).min(src.seconds());
+        let read = |src: &mut GrowingWav, seconds: f64| -> std::io::Result<Vec<f32>> {
+            let stop = (to as f64 / SR as f64).min(seconds);
             let expected = ((stop * SR as f64).round() as usize).saturating_sub(from);
             let mut samples = src.read(from as f64 / SR as f64, stop);
             if samples.len().abs_diff(expected) > 1 {
@@ -576,7 +578,7 @@ fn recover_mix(system: &Path, mic: &Path, out: &Path) -> std::io::Result<()> {
             samples.resize(expected, 0.0);
             Ok(samples)
         };
-        let mixed = duck_mix_default(&read(&mut system)?, &read(&mut mic)?);
+        let mixed = duck_mix_default(&read(&mut system, system_s)?, &read(&mut mic, mic_s)?);
         let window = mixed.get(start - from..end - from).ok_or_else(|| std::io::Error::other("Recording changed during recovery"))?;
         writer.put(None, window)?;
     }
@@ -785,6 +787,31 @@ mod tests {
         assert_eq!(crate::meetings::summary(&dir).duration, "00:35");
         assert_eq!(std::fs::read(&sys).unwrap(), saved[0]);
         assert_eq!(std::fs::read(&mic).unwrap(), saved[1]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_distinguishes_an_unreadable_track_from_an_empty_wav() {
+        let root = std::env::temp_dir().join(format!("tingo-recover-invalid-{}", rand_suffix()));
+        let dir = root.join("2026-11-04_1400_周会");
+        std::fs::create_dir_all(&dir).unwrap();
+        let system = dir.join("system.wav");
+        let mic = dir.join("mic.wav");
+        write_wav16(&mic, &[0.5; 1600]).unwrap();
+        let saved = std::fs::read(&mic).unwrap();
+        std::fs::write(&system, [0xff; 512]).unwrap();
+        assert!(interrupted(&root).pop().unwrap().recover().is_err());
+        assert!(!dir.join("录音.wav").exists());
+        assert_eq!(std::fs::read(&system).unwrap(), [0xff; 512]);
+        assert_eq!(std::fs::read(&mic).unwrap(), saved);
+        assert!(crate::meetings::leftover_files(&dir).is_empty());
+
+        // Windows 没有系统声音时可能只写了文件头，麦克风仍能恢复。
+        write_wav16(&system, &[]).unwrap();
+        interrupted(&root).pop().unwrap().recover().unwrap();
+        let recovered = read_wav16k(&dir.join("录音.wav")).unwrap();
+        assert_eq!(recovered.len(), 1600);
+        assert!((recovered[800] - 0.5).abs() < 0.001);
         std::fs::remove_dir_all(root).unwrap();
     }
 

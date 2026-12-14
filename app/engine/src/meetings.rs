@@ -69,22 +69,46 @@ pub fn new_folder(root: &Path, title: &str, when: NaiveDateTime) -> PathBuf {
 }
 
 pub fn save_transcript(tr: &Transcript, dir: &Path) -> std::io::Result<()> {
-    // 改说话人时也会保存整份转写。两份文件先写好，再逐个原子替换，以 JSON 为准。
+    // 暂存到独立子目录，不和清理残留文件的任务争用 *.tmp。JSON 是最终提交点。
+    use std::fs;
+    use std::io::{Error, ErrorKind};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
-    let key = format!("{}.{}", std::process::id(), NEXT_SAVE.fetch_add(1, Ordering::Relaxed));
-    let json = dir.join(format!(".{TRANSCRIPT_JSON}.{key}.tmp"));
-    let markdown = dir.join(format!(".{TRANSCRIPT_MD}.{key}.tmp"));
+    let staging = loop {
+        let key = NEXT_SAVE.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".transcript-{}-{key}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let mut keep_backup = false;
     let result = (|| {
+        let json = staging.join(TRANSCRIPT_JSON);
+        let markdown = staging.join(TRANSCRIPT_MD);
+        let backup = staging.join("previous.md");
+        let dest = dir.join(TRANSCRIPT_MD);
         tr.save(&json)?;
-        std::fs::write(&markdown, tr.to_markdown())?;
-        std::fs::rename(&markdown, dir.join(TRANSCRIPT_MD))?;
-        std::fs::rename(&json, dir.join(TRANSCRIPT_JSON))
+        fs::write(&markdown, tr.to_markdown())?;
+        let had_markdown = match fs::symlink_metadata(&dest) {
+            Ok(m) if m.is_file() => { fs::copy(&dest, &backup)?; true }
+            Ok(_) => return Err(Error::other(format!("Expected a regular file: {}", dest.display()))),
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        fs::rename(markdown, &dest)?;
+        if let Err(error) = fs::rename(json, dir.join(TRANSCRIPT_JSON)) {
+            let rollback = if had_markdown { fs::rename(backup, &dest) } else { fs::remove_file(&dest) };
+            if let Err(e) = rollback {
+                keep_backup = true;
+                return Err(Error::other(format!("{error}. Rollback failed: {e}. Files retained in {}", staging.display())));
+            }
+            return Err(error);
+        }
+        Ok(())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(json);
-        let _ = std::fs::remove_file(markdown);
-    }
+    if !keep_backup { let _ = fs::remove_dir_all(staging); }
     result
 }
 
@@ -601,6 +625,24 @@ pub use crate::platform::free_bytes;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_save_rolls_back_markdown_when_json_cannot_be_replaced() {
+        let dir = std::env::temp_dir().join(format!("tingo-transcript-{}", uuid::Uuid::new_v4()));
+        let json = dir.join(TRANSCRIPT_JSON);
+        let md = dir.join(TRANSCRIPT_MD);
+        // 目标是目录，保证第二次 rename 失败，即使测试进程有写权限。
+        std::fs::create_dir_all(&json).unwrap();
+        std::fs::write(json.join("keep"), b"untouched").unwrap();
+        for previous in [None, Some("原转写")] {
+            if let Some(old) = previous { std::fs::write(&md, old).unwrap(); }
+            assert!(save_transcript(&Transcript::default(), &dir).is_err());
+            assert_eq!(std::fs::read_to_string(&md).ok().as_deref(), previous);
+            assert_eq!(std::fs::read(json.join("keep")).unwrap(), b"untouched");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1 + usize::from(previous.is_some()));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn duration_prefers_full_recording_over_transcript_of_last_part() {

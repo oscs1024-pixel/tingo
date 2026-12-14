@@ -74,6 +74,29 @@ def test_rename_speakers_then_clear(client, root):
     assert [s["name"] for s in d["speaker_list"]] == ["说话人1", "说话人2"]
 
 
+@pytest.mark.parametrize("previous", [None, "原转写"])
+def test_speaker_save_rolls_back_markdown_if_json_locked(client, root, monkeypatch, previous):
+    folder = root / MID
+    raw, md = folder / "transcript.json", folder / "转写.md"
+    original = raw.read_bytes()
+    if previous is not None:
+        md.write_text(previous, encoding="utf-8")
+    replace = Path.replace
+
+    def locked_json(self, target):
+        if target == raw:
+            assert "王总" in md.read_text(encoding="utf-8")
+            raise PermissionError("JSON file locked")
+        return replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", locked_json)
+    with pytest.raises(PermissionError, match="JSON file locked"):
+        client.put(f"/api/meetings/{MID}/speakers", json={"names": ["王总", ""]})
+    assert raw.read_bytes() == original
+    assert (md.read_text(encoding="utf-8") if md.exists() else None) == previous
+    assert not list(folder.glob(".transcript-*"))
+
+
 def test_assign_speaker_clips_and_merge(client, root):
     folder = root / MID
     original = Transcript(
