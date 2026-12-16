@@ -40,10 +40,16 @@ impl GrowingWav {
     }
 
     pub fn seconds(&mut self) -> f64 {
-        let Some(h) = self.header() else { return 0.0 };
-        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        self.try_seconds().unwrap_or(0.0)
+    }
+
+    /// 监听正在录制的文件时可以等下一次读取。恢复时必须区分空音轨和不可读取的音轨。
+    pub(crate) fn try_seconds(&mut self) -> std::io::Result<f64> {
+        let size = std::fs::metadata(&self.path)?.len();
+        if size == 0 { return Ok(0.0); }
+        let h = self.header().ok_or_else(|| std::io::Error::other("Invalid WAV header"))?;
         let frames = size.saturating_sub(h.data_start) / (h.width * h.channels) as u64;
-        frames as f64 / h.rate as f64
+        Ok(frames as f64 / h.rate as f64)
     }
 
     /// [start_s, end_s) 这段，单声道 16 kHz。

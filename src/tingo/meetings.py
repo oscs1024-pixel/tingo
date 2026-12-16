@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import stat
 from datetime import date, datetime
 from pathlib import Path
+from tempfile import mkdtemp
 
 from . import terms
 from .config import env_var, load, with_legacy
@@ -57,8 +60,40 @@ def new_folder(root: Path, title: str, when: datetime | None = None) -> Path:
 
 
 def save_transcript(tr: Transcript, out_dir: Path) -> None:
-    tr.save(out_dir / TRANSCRIPT_JSON)
-    (out_dir / TRANSCRIPT_MD).write_text(tr.to_markdown(), encoding="utf-8")
+    # JSON 是最终提交点。若 JSON 被占用，撤回刚替换的 Markdown。
+    staging = Path(mkdtemp(prefix=".transcript-", dir=out_dir))
+    raw, md = staging / TRANSCRIPT_JSON, staging / TRANSCRIPT_MD
+    dest, backup = out_dir / TRANSCRIPT_MD, staging / "previous.md"
+    keep_backup = False
+    try:
+        tr.save(raw)
+        md.write_text(tr.to_markdown(), encoding="utf-8")
+        try:
+            mode = dest.lstat().st_mode
+        except FileNotFoundError:
+            had_markdown = False
+        else:
+            if not stat.S_ISREG(mode):
+                raise OSError(f"Expected a regular file: {dest}")
+            shutil.copy2(dest, backup)
+            had_markdown = True
+        md.replace(dest)
+        try:
+            raw.replace(out_dir / TRANSCRIPT_JSON)
+        except OSError:
+            try:
+                if had_markdown:
+                    backup.replace(dest)
+                else:
+                    dest.unlink()
+            except OSError as error:
+                keep_backup = True
+                error.add_note(f"Transcript rollback failed. Files retained in {staging}")
+                raise
+            raise
+    finally:
+        if not keep_backup:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def meeting_date(folder: Path) -> date:

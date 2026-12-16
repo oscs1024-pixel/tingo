@@ -6,9 +6,9 @@ import { bindLocalMinutesSettings, usesLocalMinutes } from "../local-minutes";
 import { api, type Config, isIOS, type Job, type LocalProvider } from "../api";
 import { $, $$, $maybe, errorMessage, esc, ICON, main, toast } from "../dom";
 import { refreshEnv } from "../sidebar";
-import { isBusy, S } from "../state";
+import { DEFAULT_ASR, isBusy, S } from "../state";
 import { applyLang, type LangPref, renderShell, t } from "../i18n";
-import { bindSourcePicker, downloadInit, sourcePicker } from "../source";
+import { bindSourcePicker, downloadInit, modelSource, sourcePicker } from "../source";
 import { checkUpdate, showUpdate } from "../update";
 import { onboarded } from "./welcome";
 import { confirmBox, deleteAudio, fmtBytes } from "../manage";
@@ -132,6 +132,8 @@ interface AsrModel {
   name: string;
   desc: string;
   size_mb: number;
+  size_mb_cn?: number;
+  default?: boolean;
   ready: boolean;
   active: boolean;
   /** 比如会议语言选了英文、当前是只认中文的 Paraformer */
@@ -153,24 +155,31 @@ async function drawAsr(): Promise<void> {
     box.hidden = true;
     return;
   }
-  const job = S.job;
-  const dlId = job?.kind === "models" && isBusy(job) ? job.meeting || "paraformer" : "";
+  if (!box.isConnected) return;
+  // 旧版后端不带 default 标识，当时的默认模型是 Paraformer。
+  const defaultId = list.find((m) => m.default)?.id ?? "paraformer";
+  const current = list.find((m) => m.active);
+  const subtitle = $maybe('.set-nav [data-tab="asr"] small');
+  if (current && subtitle) subtitle.textContent = current.name;
+  const job = S.jobs.find((j) => j.kind === "models" && isBusy(j)) ?? S.job;
+  const dlId = job.kind === "models" && isBusy(job) ? job.meeting || defaultId : "";
+  const size = (m: AsrModel, src = modelSource()) => src === "cn" ? m.size_mb_cn ?? m.size_mb : m.size_mb;
   const action = (m: AsrModel) => {
     if (m.system && m.available === false) return `<span class="asr-badge">${t("不可用", "Unavailable")}</span>`;
     if (m.active && m.ready) return `<span class="asr-badge">${t("使用中", "In use")}</span>`;
     if (m.ready)
-      return `${m.id !== "paraformer" && !m.system ? `<button class="btn ghost asr-del" data-del="${m.id}">${delArmed.has(m.id) ? t("确认删除", "Confirm") : t("删除", "Delete")}</button>` : ""}<button class="btn" data-use="${m.id}">${t("使用", "Use")}</button>`;
+      return `${m.id !== defaultId && !m.system ? `<button class="btn ghost asr-del" data-del="${m.id}">${delArmed.has(m.id) ? t("确认删除", "Confirm") : t("删除", "Delete")}</button>` : ""}<button class="btn" data-use="${m.id}">${t("使用", "Use")}</button>`;
     if (m.id === dlId) return `<div class="asr-prog"><div class="asr-bar"><i id="asrBar"></i></div><small id="asrText">${t("准备下载…", "Starting download…")}</small></div>`;
     if (m.system) return `<button class="btn" data-dl="${m.id}" ${dlId ? "disabled" : ""}>${t("检查／安装", "Check / install")}</button>`;
-    return `<button class="btn" data-dl="${m.id}" ${dlId ? "disabled" : ""}>${ICON.download}${t("下载", "Download")} · ${m.size_mb} MB</button>`;
+    return `<button class="btn" data-dl="${m.id}" ${dlId ? "disabled" : ""}>${ICON.download}<span>${t("下载", "Download")} · <span data-size>${size(m)}</span> MB</span></button>`;
   };
   box.hidden = false;
-  // 还有没下载的模型时才让选线路（SenseVoice、Fun-ASR-Nano 的模型包只在 GitHub 上，线路只影响共用的标点、声纹、VAD）
+  // 模型和缺少的配套文件随线路不同而变化。
   $("#sAsrList", box).innerHTML = (list.some((m) => !m.ready) && !dlId ? sourcePicker() : "") + list
     .map(
       (m) => `
       <div class="asr-row ${m.active ? "on" : ""}">
-        <div class="asr-main"><b>${esc(m.name)}</b>${m.id === "paraformer" ? `<em>${t("默认", "Default")}</em>` : ""}<small>${esc(m.desc)}</small>${m.warning ? `<small class="asr-warn">${esc(m.warning)}</small>` : ""}</div>
+        <div class="asr-main"><b>${esc(m.name)}</b>${m.id === defaultId ? `<em>${t("默认", "Default")}</em>` : ""}<small>${esc(m.desc)}</small>${m.warning ? `<small class="asr-warn">${esc(m.warning)}</small>` : ""}</div>
         <div class="asr-act">${action(m)}</div>
       </div>`,
     )
@@ -187,7 +196,12 @@ async function drawAsr(): Promise<void> {
     }
     drawAsr();
   };
-  bindSourcePicker(box);
+  bindSourcePicker(box, (src) => {
+    for (const m of list) {
+      const amount = $maybe(`[data-dl="${m.id}"] [data-size]`, box);
+      if (amount) amount.textContent = String(size(m, src));
+    }
+  });
   $$<HTMLButtonElement>("[data-dl]", box).forEach((b) => (b.onclick = () => act(`/api/models/${b.dataset.dl}/download`, downloadInit())));
   $$<HTMLButtonElement>("[data-use]", box).forEach(
     (b) => (b.onclick = () => act(`/api/models/${b.dataset.use}/use`, { method: "POST" }, t("已切换，下一次转写起生效", "Switched — takes effect from the next transcription"))),
@@ -272,7 +286,7 @@ function subtitle(tab: Tab, x: Ctx): string {
     case "llm":
       return isIOS() && usesLocalMinutes() ? "手机离线 · MiniCPM" : c.model || t("未设置", "Not set");
     case "asr":
-      return S.env?.asr_model ?? "Paraformer-large";
+      return S.env?.asr_model ?? DEFAULT_ASR.name;
     case "hotwords":
       return c.hotwords.length ? t(`${c.hotwords.length} 个`, `${c.hotwords.length} words`) : t("未添加", "None");
     case "push":
@@ -469,8 +483,8 @@ function panelAsr(x: Ctx): void {
   $("#sAsr").innerHTML = `
     <h2>${t("识别模型", "Speech model")}</h2>
     <p class="hint">${t(
-      "把录音变成文字的模型，都在本机运行，录音不会上传。默认的 Paraformer 适合大多数中文会议；会上中英文混着说可以换 SenseVoice，要更准、想让热词在识别时就生效可以换 Fun-ASR-Nano。切换后从下一次转写起生效。",
-      "Turns audio into text, entirely on this computer — audio is never uploaded. Paraformer (default) is best for Chinese; SenseVoice handles English and mixed-language meetings; Fun-ASR-Nano is the most accurate and applies your hotwords during recognition. Changes apply from the next transcription.",
+      "识别在本机完成，录音不会上传。X-ASR zh-en 可自动识别中文、英文和中英混说，无需切换会议语言。更换模型后，下次转写生效。",
+      "Speech recognition runs locally. With X-ASR zh-en you can switch between Chinese and English mid-meeting without changing the language setting. Model changes apply to the next transcription.",
     )}</p>
     <div class="field" style="margin-bottom:14px"><label>${t("会议里说的语言", "Meeting language")}</label>
       ${segChoice("sAsrLang", x.c.asr_language ?? "zh", [
@@ -733,9 +747,9 @@ function panelLang(x: Ctx): void {
           "选了和会议不同的语言时，大模型会边整理边翻译，比如英文会议也能出中文纪要。",
           "If it differs from the meeting language, the LLM translates while writing — e.g. English minutes for a Chinese meeting.",
         )}</small></div>
-      <div class="field"><label>${t("会议里说的语言", "Meeting language")}</label>
-        <small class="hint">${t("在「识别模型」里设置：识别模型要知道会上说的是哪种语言。", "Set under Speech model — the recognizer needs to know what language is spoken.")}
-          <a href="#/settings/asr">${t("去设置", "Open")}</a></small></div>
+      ${S.env?.models_downloadable ? `<div class="field"><label>${t("会议里说的语言", "Meeting language")}</label>
+        <small class="hint">${t("部分识别模型需要指定语言。X-ASR zh-en 会自动识别中英文。", "Some models need a language setting. X-ASR zh-en detects Chinese and English automatically.")}
+          <a href="#/settings/asr">${t("去设置", "Open")}</a></small></div>` : ""}
     </div>
     ${panelFoot()}`;
   const ui = bindSeg("sUiLang");

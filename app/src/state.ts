@@ -22,6 +22,9 @@ export const S: {
 const BUSY = new Set<JobState>(["recording", "saving", "finalizing", "loading", "transcribing", "summarizing", "downloading", "merging"]);
 export const isBusy = (j: Job | undefined): boolean => !!j && BUSY.has(j.state);
 
+/** 计时器和侧边栏显示累计时长。实时转写和重点标记仍按当前段定位。 */
+export const recordingMs = (j: Job): number => (j.prior_ms ?? 0) + (j.elapsed ?? 0) * 1000;
+
 const LABELS: Partial<Record<JobState, [string, string]>> = {
   saving: ["正在保存", "Saving"],
   finalizing: ["转写最后一段", "Transcribing the last part"],
@@ -31,6 +34,7 @@ const LABELS: Partial<Record<JobState, [string, string]>> = {
   downloading: ["下载识别模型", "Downloading speech model"],
   merging: ["正在合并", "Merging"],
 };
+export const DEFAULT_ASR = { id: "x-asr", name: "X-ASR zh-en" };
 /** 桌面版还没下载识别模型（Python 版会在首次转写时自动下载，不用这个判断）。 */
 export const needsModels = (): boolean => !!S.env?.models_downloadable && !S.env.model_cached;
 
@@ -45,7 +49,10 @@ export const jobOf = (meeting: string): Job | undefined => S.jobs.find((j) => j.
 /** 任务标题：会议名（去掉日期时间前缀），或者下载的模型 */
 export function jobTitle(j: Job): string {
   if (j.kind === "update") return t("下载新版 Tingo", "Downloading Tingo update");
-  if (j.kind === "models") return `${isBusy(j) ? t("下载识别模型", "Downloading speech model") : t("识别模型", "Speech model")}${j.meeting && j.meeting !== "paraformer" ? ` · ${j.meeting}` : ""}`;
+  if (j.kind === "models") {
+    const name = j.meeting === DEFAULT_ASR.id ? DEFAULT_ASR.name : j.meeting;
+    return `${isBusy(j) ? t("下载识别模型", "Downloading speech model") : t("识别模型", "Speech model")}${name ? ` · ${name}` : ""}`;
+  }
   const known = S.meetings.find((m) => m.id === j.meeting)?.title;
   return known || (j.meeting ?? "").replace(/^\d{4}-\d{2}-\d{2}_\d{4}_/, "") || t("会议", "Meeting");
 }
@@ -129,6 +136,7 @@ export function progressOf(j: Job): number {
 /** 一句话说清任务现在在干什么 */
 export function jobDetail(j: Job): string {
   if (j.state === "error") return j.error || t("没有完成", "Didn't finish");
+  if (j.kind === "recover") return j.state === "done" ? t("录音已恢复", "Recording recovered") : t("正在恢复录音", "Recovering recording");
   if (j.state === "done") return j.kind === "models" || j.kind === "update" ? t("下载完成", "Downloaded") : j.kind === "merge" ? t("已合并", "Merged") : t("纪要已生成", "Minutes ready");
   if (j.state === "merging") return j.stage || stateLabel(j.state);
   if (j.kind === "models" || j.kind === "update") return j.stage || t("准备下载…", "Starting download…");

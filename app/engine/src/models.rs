@@ -1,9 +1,8 @@
-//! 识别模型：首次启动时下载（约 330 MB），并把 FunASR 官方 ONNX 转成 sherpa-onnx 能加载的样子。
-//! 另外几个可选的识别模型（SenseVoice、Fun-ASR-Nano、中英双语的 X-ASR、英文的 Parakeet）在设置里按需下载，见 [`catalog`]。
+//! 首次安装下载 X-ASR zh-en、声纹和 VAD。其他引擎在设置里按需安装。
+//! X-ASR 等模型自带标点，只有 Paraformer 和 SenseVoice 需要额外下载 CT-Transformer。
 //!
-//! - 识别：FunASR Paraformer-large int8（ModelScope，国内直连）。sherpa-onnx 要求模型里带
-//!   lfr_window_size / neg_mean / inv_stddev / vocab_size 等元数据，官方文件没有，下载后补上。
-//! - 标点、声纹、VAD：sherpa-onnx 的发布文件（GitHub）。
+//! FunASR Paraformer-large int8 的原始 ONNX 来自 ModelScope。sherpa-onnx 要求模型里带
+//! lfr_window_size / neg_mean / inv_stddev / vocab_size 等元数据，下载后补上。
 //!
 //! 补元数据不解析整个模型：protobuf 的消息在末尾追加字段等于给它加字段，
 //! 所以直接在文件末尾追加 ModelProto.metadata_props（字段 14）即可，238 MB 的模型不用整个读进内存。
@@ -30,9 +29,9 @@ const PUNCT_TAR: &str = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024
 /// 模型从哪儿下：界面里让用户选。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
-    /// 国内镜像：识别模型、标点走 ModelScope，声纹、VAD 走 hf-mirror。标点模型镜像上只有完整版，比量化版大 230 MB
+    /// 国内镜像：X-ASR、声纹、VAD 走 hf-mirror，Paraformer 和标点走 ModelScope
     Cn,
-    /// GitHub 官方发布：体积最小，国内经常很慢
+    /// 官方源：X-ASR 走 Hugging Face，声纹和 VAD 走 GitHub
     Github,
 }
 
@@ -65,14 +64,23 @@ pub struct ModelInfo {
 
 pub fn catalog() -> [ModelInfo; 6] {
     [
+        ModelInfo {
+            kind: AsrKind::XAsr,
+            name: "X-ASR zh-en",
+            desc: tr(
+                "支持中文、英文和中英混说，自动添加标点并处理英文大小写。",
+                "Recognizes Chinese, English and mixed speech with automatic punctuation and capitalization.",
+            ),
+            size: XASR_SIZES.iter().sum(),
+        },
         ModelInfo { kind: AsrKind::AppleSpeech, name: "Apple Speech",
             desc: tr("macOS 26+ 系统本地识别；请明确选择中文或英文。系统管理语言模型，仍需基础声纹模型", "On-device system speech on macOS 26+. Select Chinese or English. Language assets are system-managed; shared speaker models are still needed"), size: 0 },
         ModelInfo {
             kind: AsrKind::Paraformer,
             name: "Paraformer-large",
             desc: tr(
-                "默认。中文准、速度快、内存占用小；热词交给大模型在纪要里纠正",
-                "Default. Accurate for Chinese, fast, light on memory; hotwords are corrected by the language model in the minutes. Chinese only",
+                "适合纯中文会议，速度快、内存占用小。热词由大模型在纪要里纠正",
+                "Chinese only. Fast and light on memory. The language model corrects hotwords in the minutes.",
             ),
             size: paraformer_downloads().iter().map(|d| d.size).sum(),
         },
@@ -80,8 +88,8 @@ pub fn catalog() -> [ModelInfo; 6] {
             kind: AsrKind::SenseVoice,
             name: "SenseVoice",
             desc: tr(
-                "多语种：中、英、日、韩、粤语混着说也能认；纯中文会议的错字比默认模型多一些",
-                "Multilingual: Chinese, English, Japanese, Korean and Cantonese, even mixed; a few more errors than the default on all-Chinese meetings",
+                "多语种：中、英、日、韩、粤语混着说也能认；纯中文会议的错字比 Paraformer 多一些",
+                "Multilingual: Chinese, English, Japanese, Korean and Cantonese, even mixed; a few more errors than Paraformer on all-Chinese meetings",
             ),
             size: 165_783_878,
         },
@@ -89,8 +97,8 @@ pub fn catalog() -> [ModelInfo; 6] {
             kind: AsrKind::FunAsrNano,
             name: "Fun-ASR-Nano",
             desc: tr(
-                "最准、断句最自然，识别时直接用上热词（人名、项目代号）；速度约为默认的 1/4，内存约 2 GB",
-                "Most accurate with the most natural sentence breaks, and uses hotwords (names, project code names) while recognizing; about 1/4 the speed of the default, about 2 GB of memory",
+                "最准、断句最自然，识别时直接用上热词（人名、项目代号）；速度约为 Paraformer 的 1/4，内存约 2 GB",
+                "Most accurate with the most natural sentence breaks, and uses hotwords (names, project code names) while recognizing; about 1/4 the speed of Paraformer, about 2 GB of memory",
             ),
             size: 841_730_611,
         },
@@ -98,31 +106,22 @@ pub fn catalog() -> [ModelInfo; 6] {
             kind: AsrKind::Parakeet,
             name: "Parakeet-TDT 0.6B v2",
             desc: tr(
-                "只认英文：英文会议最准，自带标点和大小写；速度约为默认的 1/3，比 Fun-ASR-Nano 省电得多",
-                "English only: the most accurate for English meetings, with punctuation and capitalization; about 1/3 the speed of the default and far lighter than Fun-ASR-Nano",
+                "只认英文：英文会议最准，自带标点和大小写；速度约为 Paraformer 的 1/3，比 Fun-ASR-Nano 省电得多",
+                "English only: the most accurate for English meetings, with punctuation and capitalization; about 1/3 the speed of Paraformer and far lighter than Fun-ASR-Nano",
             ),
             size: 482_440_461,
-        },
-        ModelInfo {
-            kind: AsrKind::XAsr,
-            name: "X-ASR zh-en",
-            desc: tr(
-                "中英双语：中文比默认模型准，会上夹的英文词也认得出，自带标点和大小写；速度和默认模型差不多，下载比它大一倍多",
-                "Chinese and English: more accurate than the default on Chinese, recognizes English words mixed in, with punctuation and capitalization; about as fast as the default, more than twice the download size",
-            ),
-            size: XASR_SIZES.iter().sum(),
         },
     ]
 }
 
 /// 可选模型的发布包（sherpa-onnx 打包好的，解压即用）
-fn archive(kind: AsrKind) -> Option<&'static str> {
+fn archive(kind: AsrKind) -> Option<(&'static str, &'static str)> {
     match kind {
         // X-ASR 不是 sherpa-onnx 的发布包，是几个单独的文件，见 [`xasr_downloads`]
         AsrKind::Paraformer | AsrKind::AppleSpeech | AsrKind::XAsr => None,
-        AsrKind::SenseVoice => Some("sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"),
-        AsrKind::FunAsrNano => Some("sherpa-onnx-funasr-nano-int8-2025-12-30"),
-        AsrKind::Parakeet => Some("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"),
+        AsrKind::SenseVoice => Some(("sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09", "download/sensevoice.tar.bz2")),
+        AsrKind::FunAsrNano => Some(("sherpa-onnx-funasr-nano-int8-2025-12-30", "download/funasr-nano.tar.bz2")),
+        AsrKind::Parakeet => Some(("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", "download/parakeet.tar.bz2")),
     }
 }
 
@@ -134,7 +133,7 @@ fn paraformer_downloads() -> Vec<Download> {
     ]
 }
 
-/// VAD、标点、声纹：所有识别模型共用
+/// 声纹和 VAD 共用，标点根据识别引擎选取。
 fn base_downloads(source: Source) -> Vec<Download> {
     if source == Source::Cn {
         // 和 GitHub 上的结果实测一致：分段、说话人完全相同，只是标点偶尔差一个逗号（完整版 vs 量化版）
@@ -159,75 +158,73 @@ fn base_downloads(source: Source) -> Vec<Download> {
     ]
 }
 
-fn downloads(source: Source) -> Vec<Download> {
-    let mut v = paraformer_downloads();
-    v.extend(base_downloads(source));
-    v
+/// 下载计划同时供首装、设置页和进度提示使用。
+fn downloads(kind: AsrKind, source: Source) -> Vec<Download> {
+    let mut list = base_downloads(source);
+    if kind.punctuates() {
+        list.retain(|d| !matches!(d.to, "punct/model.onnx" | "download/punct.tar.bz2"));
+    }
+    match kind {
+        AsrKind::AppleSpeech => {}
+        AsrKind::XAsr => list.extend(xasr_downloads(source)),
+        AsrKind::Paraformer => list.extend(paraformer_downloads()),
+        other => {
+            let (name, to) = archive(other).expect("archive for packaged ASR model");
+            let size = catalog().iter().find(|m| m.kind == other).unwrap().size;
+            list.push(Download { url: format!("{SHERPA}/asr-models/{name}.tar.bz2"), to, size });
+        }
+    }
+    list
+}
+
+fn pending(paths: &ModelPaths, kind: AsrKind, source: Source) -> Vec<Download> {
+    downloads(kind, source).into_iter().filter(|d| !final_exists(paths, d.to)).collect()
 }
 
 pub fn total_size(source: Source) -> u64 {
-    downloads(source).iter().map(|d| d.size).sum()
+    downloads(AsrKind::DEFAULT, source).iter().map(|d| d.size).sum()
 }
 
-/// 下载一个识别模型（连同还没下载的基础模型）。`progress(已下载字节, 总字节)`。
+/// 未安装时按实际缺少的文件估算，已安装时只显示识别模型本身的大小。
+pub(crate) fn size_mb(paths: &ModelPaths, model: &ModelInfo, source: Source) -> u64 {
+    let bytes = if paths.ready_for(model.kind) {
+        model.size
+    } else {
+        pending(paths, model.kind, source).iter().map(|d| d.size).sum()
+    };
+    (bytes + 500_000) / 1_000_000
+}
+
+/// 下载一个识别模型及其缺少的依赖。`progress(已下载字节, 总字节)`。
 pub fn ensure_model(
     paths: &ModelPaths,
     kind: AsrKind,
     source: Source,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(), String> {
-    if kind == AsrKind::AppleSpeech {
-        let list = base_downloads(source);
-        fetch_all(paths, &list, &mut progress)?;
-        if !paths.punct().is_file() { extract_punct(&paths.dir.join("download/punct.tar.bz2"), paths.punct().parent().unwrap())?; }
-        cleanup(paths, &list);
-        return if paths.base_ready() { Ok(()) } else { Err("Shared speech models are incomplete".into()) };
-    }
-    if kind == AsrKind::XAsr {
-        if paths.base_ready() && paths.asr_ready(kind) {
-            return Ok(());
-        }
-        let mut list = if paths.base_ready() { Vec::new() } else { base_downloads(source) };
-        list.extend(xasr_downloads(source));
-        fetch_all(paths, &list, &mut progress)?;
-        if !paths.punct().is_file() {
-            extract_punct(&paths.dir.join("download/punct.tar.bz2"), paths.punct().parent().unwrap())?;
-        }
-        cleanup(paths, &list);
-        return if paths.base_ready() && paths.asr_ready(kind) {
-            Ok(())
-        } else {
-            Err(tr("模型下载完了但文件不全，删掉后重新下载试试", "The model was downloaded but some files are missing; delete it and download again").into())
-        };
-    }
-    let Some(name) = archive(kind) else { return ensure(paths, source, progress) };
-    if paths.base_ready() && paths.asr_ready(kind) {
+    if paths.ready_for(kind) {
         return Ok(());
     }
-    // SenseVoice、Fun-ASR-Nano、Parakeet 的模型包只在 GitHub 上有
-    let mut list = if paths.base_ready() { Vec::new() } else { base_downloads(source) };
-    let size = catalog().iter().find(|m| m.kind == kind).map(|m| m.size).unwrap_or(0);
-    let tar_to: &'static str = match kind {
-        AsrKind::SenseVoice => "download/sensevoice.tar.bz2",
-        AsrKind::Parakeet => "download/parakeet.tar.bz2",
-        _ => "download/funasr-nano.tar.bz2",
-    };
-    list.push(Download { url: format!("{SHERPA}/asr-models/{name}.tar.bz2"), to: tar_to, size });
+    let list = pending(paths, kind, source);
     fetch_all(paths, &list, &mut progress)?;
-    if !paths.punct().is_file() {
-        extract_punct(&paths.dir.join("download/punct.tar.bz2"), paths.punct().parent().unwrap())?;
+    if !kind.punctuates() && !paths.punct().is_file() {
+        extract_punct(&paths.dir.join("download/punct.tar.bz2"), &paths.dir.join("punct"))?;
     }
-    extract_dir(&paths.dir.join(tar_to), &paths.asr_dir(kind))?;
+    if !paths.asr_ready(kind) {
+        if kind == AsrKind::Paraformer {
+            prepare_paraformer(&paths.dir.join("download"), &paths.asr_dir(kind))?;
+        } else if let Some((_, tar)) = archive(kind) {
+            extract_dir(&paths.dir.join(tar), &paths.asr_dir(kind))?;
+        }
+    }
+    if !paths.ready_for(kind) {
+        return Err(tr(
+            "模型下载完了但文件不全，请重新下载",
+            "Some model files are missing. Please retry the download.",
+        ).into());
+    }
     cleanup(paths, &list);
-    if paths.base_ready() && paths.asr_ready(kind) {
-        Ok(())
-    } else {
-        Err(tr(
-            "模型解压完了但文件不全，删掉后重新下载试试",
-            "The model was unpacked but some files are missing; delete it and download again",
-        )
-        .into())
-    }
+    Ok(())
 }
 
 /// X-ASR 的四个文件直接下到模型目录（断点续传；下完的文件跳过）
@@ -245,9 +242,9 @@ fn xasr_downloads(source: Source) -> Vec<Download> {
         .collect()
 }
 
-/// 删除一个可选的识别模型（默认的 Paraformer 不删）
+/// 删除一个可选的识别模型，保留默认引擎和系统管理的模型。
 pub fn remove_model(paths: &ModelPaths, kind: AsrKind) -> Result<(), String> {
-    if matches!(kind, AsrKind::Paraformer | AsrKind::AppleSpeech) {
+    if matches!(kind, AsrKind::DEFAULT | AsrKind::AppleSpeech) {
         return Err(tr("默认模型不能删除", "The default model can't be deleted").into());
     }
     fs::remove_dir_all(paths.asr_dir(kind)).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e.to_string()) })
@@ -289,29 +286,9 @@ fn cleanup(paths: &ModelPaths, list: &[Download]) {
     }
 }
 
-/// 下载并准备好全部模型。`progress(已下载字节, 总字节)`。可以重复调用：已完成的文件跳过，断点续传。
-pub fn ensure(paths: &ModelPaths, source: Source, mut progress: impl FnMut(u64, u64)) -> Result<(), String> {
-    if paths.ready() {
-        return Ok(());
-    }
-    let dir = &paths.dir;
-    let list = downloads(source);
-    fetch_all(paths, &list, &mut progress)?;
-    prepare_paraformer(&dir.join("download"), &dir.join("paraformer"))?;
-    // 国内镜像直接下的是 punct/model.onnx，没有压缩包
-    if !paths.punct().is_file() {
-        extract_punct(&dir.join("download/punct.tar.bz2"), &dir.join("punct"))?;
-    }
-    cleanup(paths, &list);
-    if paths.ready() {
-        Ok(())
-    } else {
-        Err(tr(
-            "模型准备完了但文件不全，请删除模型目录后重试",
-            "The models were prepared but some files are missing; delete the models folder and try again",
-        )
-        .into())
-    }
+/// 首次启动安装默认引擎，已有选择时补齐该引擎的依赖。
+pub fn ensure(paths: &ModelPaths, source: Source, progress: impl FnMut(u64, u64)) -> Result<(), String> {
+    ensure_model(paths, paths.active(), source, progress)
 }
 
 /// 中间文件（download/ 下的）在最终产物已就绪时不用再下。
@@ -320,7 +297,7 @@ fn final_exists(paths: &ModelPaths, to: &str) -> bool {
         "download/paraformer.onnx" | "download/am.mvn" | "download/tokens.json" => {
             paths.paraformer().is_file() && paths.tokens().is_file()
         }
-        "download/punct.tar.bz2" => paths.punct().is_file(),
+        "download/punct.tar.bz2" | "punct/model.onnx" => paths.punct().is_file(),
         "download/sensevoice.tar.bz2" => paths.asr_ready(AsrKind::SenseVoice),
         "download/funasr-nano.tar.bz2" => paths.asr_ready(AsrKind::FunAsrNano),
         "download/parakeet.tar.bz2" => paths.asr_ready(AsrKind::Parakeet),
@@ -554,6 +531,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_install_only_needs_x_asr_vad_and_speaker() {
+        let paths = ModelPaths::new(std::env::temp_dir().join(format!("tingo-x-asr-{}", uuid::Uuid::new_v4())));
+        assert_eq!(paths.active(), AsrKind::XAsr);
+        assert!(!paths.ready());
+        let mut expected: Vec<_> = paths.required_files(AsrKind::XAsr).collect();
+        expected.sort();
+        assert_eq!(expected.len(), 6);
+        assert!(!expected.contains(&paths.punct()));
+        for (source, bytes) in [(Source::Github, 643_511_877), (Source::Cn, 644_675_545)] {
+            let mut plan: Vec<_> = pending(&paths, paths.active(), source).iter().map(|d| paths.dir.join(d.to)).collect();
+            plan.sort();
+            assert_eq!(plan, expected);
+            assert_eq!(total_size(source), bytes);
+        }
+        for path in expected {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "test").unwrap();
+        }
+        assert!(paths.ready());
+        ensure(&paths, Source::Cn, |_, _| panic!("unexpected download")).unwrap();
+        assert!(remove_model(&paths, AsrKind::XAsr).is_err());
+        // 从 X-ASR 切到中文模型时仍会补齐标点，但不会重下声纹和 VAD。
+        for kind in [AsrKind::Paraformer, AsrKind::SenseVoice] {
+            let list = pending(&paths, kind, Source::Github);
+            assert!(list.iter().any(|d| d.to == "download/punct.tar.bz2"));
+            assert!(!list.iter().any(|d| d.to.starts_with("x-asr/") || d.to == "campplus_zh.onnx" || d.to == "silero_vad.onnx"));
+        }
+        fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    #[test]
+    fn upgrades_keep_working_offline_and_respect_explicit_choices() {
+        let paths = ModelPaths::new(std::env::temp_dir().join(format!("tingo-upgrade-{}", uuid::Uuid::new_v4())));
+        let install = |kind| {
+            for path in paths.required_files(kind) {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "test").unwrap();
+            }
+        };
+        install(AsrKind::Paraformer);
+        assert_eq!(paths.active(), AsrKind::Paraformer);
+        assert!(paths.ready());
+        install(AsrKind::XAsr);
+        assert_eq!(paths.active(), AsrKind::XAsr);
+        paths.set_active(AsrKind::Paraformer).unwrap();
+        assert_eq!(paths.active(), AsrKind::Paraformer);
+        fs::remove_file(paths.punct()).unwrap();
+        assert!(!paths.ready());
+        assert!(paths.ready_for(AsrKind::XAsr));
+        paths.set_active(AsrKind::XAsr).unwrap();
+        remove_model(&paths, AsrKind::Paraformer).unwrap();
+        assert!(paths.ready());
+        assert!(!paths.paraformer().exists());
+        fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    #[test]
     fn every_optional_model_has_a_catalog_entry_and_an_archive() {
         for kind in AsrKind::ALL {
             let info = catalog().into_iter().find(|m| m.kind == kind).expect("in the catalog");
@@ -569,7 +603,7 @@ mod tests {
         assert!(list.iter().all(|d| d.url.starts_with("https://hf-mirror.com/GilgameshWind/X-ASR-zh-en/")));
         assert!(xasr_downloads(Source::Github)[0].url.starts_with("https://huggingface.co/"));
         assert_eq!(catalog().iter().find(|m| m.kind == AsrKind::XAsr).unwrap().size, 614_586_885);
-        assert_eq!(archive(AsrKind::Parakeet), Some("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"));
+        assert_eq!(archive(AsrKind::Parakeet), Some(("sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8", "download/parakeet.tar.bz2")));
     }
 
     #[test]

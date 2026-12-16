@@ -24,10 +24,10 @@ Tingo records the audio of Zoom, Teams, Google Meet, Tencent Meeting or Feishu c
 <p align="center"><img src="docs/screenshots/en/demo.gif" width="880" alt="Demo: search across meetings, jump to the original words, expand fishbone quotes, watch the minutes being written"></p>
 
 - **Audio never leaves your Mac.** Speech recognition and speaker diarization run locally; nothing is uploaded. Minutes can be written by OpenAI, Claude, Gemini, DeepSeek, Qwen, Kimi or any OpenAI-compatible API, or by a local Ollama model, fully offline.
-- **Multilingual.** English, Chinese, Japanese, Korean and Cantonese are recognized with SenseVoice, even when they're mixed in one meeting. For Chinese meetings, FunASR's Paraformer handles punctuation, numbers and names far better than English-first stacks. Relative dates ("next Wednesday", "end of month") are resolved against the meeting date.
+- **Mix English and Chinese in one meeting** with X-ASR zh-en, the default desktop model. Switch to SenseVoice for Japanese, Korean or Cantonese. Tingo resolves relative dates like "next Wednesday" against the meeting date.
 - **Every claim has a source.** Each line of the minutes carries a timestamp that jumps to that second of the recording. The fishbone diagram counts how much original speech backs each branch and flags the ones with **no evidence**, so hand-waving is visible at a glance.
 - **English and Chinese interface.** The app, the minutes and every export work in both languages, and the minutes can be written in a different language from the meeting.
-- **About 13 MB to download.** Tauri + Rust, no Python or ffmpeg needed. A live recording is fully transcribed seconds after you hit stop; a 76-minute file imports in about 3.5 minutes on an M1 Pro.
+- **The desktop installer is about 13 MB.** Tingo downloads speech models separately at first launch. The app runs without Python or ffmpeg.
 
 Looking for a **free, open-source, local alternative to Otter.ai, Granola, Fireflies.ai or Fathom**, an AI meeting note taker that never uploads your audio? That's what Tingo is for.
 
@@ -69,7 +69,11 @@ Search the meeting list and Tingo looks through every transcript, lists the matc
 
 Transcription happens while you record, so the full transcript is ready seconds after you stop. Speakers are separated by voice. Instead of renaming them one by one, let the AI guess who's who from how people address each other and introduce themselves; every guess comes with its evidence. Names you've already entered are kept, and you can save and regenerate the minutes in one step.
 
-Forgot to stop? Recording ends by itself when the meeting app quits or after 10 minutes of silence (adjustable), and the silent tail is trimmed. Click any sentence to play from there; the current sentence is highlighted during playback.
+Click a timestamp to play the recording from that point. The current passage is highlighted as you listen.
+
+If a line is attributed to the wrong person, open **Transcript** and click **Assign speaker** beside the passage. Listen to each clip, select the sentences to correct and choose an existing speaker or add a new one. If one person has two labels, merge all their clips under one name. Saving updates the transcript. Regenerate the minutes to include your changes.
+
+On desktop, recording continues when you close the window. Click Tingo in the Mac Dock or the Windows taskbar to return. Quitting Tingo stops recording. Tingo can also stop when the meeting app quits or after 10 minutes of silence (adjustable), trimming the silent tail.
 
 <p align="center"><img src="docs/screenshots/en/transcript.png" width="820" alt="Transcript with speakers"></p>
 
@@ -95,19 +99,21 @@ Regenerating or editing the minutes keeps the previous version, and a failed gen
 - **Tags and archive**: tag meetings by project or type and filter by tag; archive finished ones (they stay searchable).
 - **Bulk actions**: select several meetings to tag, archive or delete them at once.
 - **Rename** any meeting without touching its folder.
-- **Continue and merge**: keep recording onto a meeting that was cut short, and the parts are joined into one meeting with one set of minutes; or select several meetings and merge them.
+- **Continue and merge**. On startup, the desktop app tries to recover audio saved before an interruption. Click **Continue** to include the previous duration in the timer when available. Tingo joins the parts when you stop. You can also select separate recordings in the meeting list and merge them.
 - **Undoable deletes**: deleting a meeting or only its recording moves it to the Trash.
 - **Storage**: see what takes space and remove recordings older than N days (optionally only archived ones) while keeping transcripts and minutes.
 
 ### Swappable speech models
 
-Pick the recognizer that fits your meetings in Settings; all of them run locally:
+Choose a local recognizer in **Settings → Speech model**. New desktop installations use the same default in both interface languages. If you selected a model in Settings, Tingo keeps that choice when you upgrade.
 
 | Model | Best for |
 |---|---|
-| **SenseVoice** | English, Japanese, Korean, Cantonese, and meetings that mix languages. The default when the app is in English |
-| **Paraformer-large** | Chinese meetings: fast, accurate and light on memory. The default when the app is in Chinese |
-| **Fun-ASR-Nano** | The most accurate Chinese recognition, and it applies your hotwords (names, project code names) while recognizing; about 1/4 the speed, about 2 GB of memory |
+| **X-ASR zh-en** (default) | English, Chinese or both in the same meeting, with automatic punctuation and capitalization |
+| **SenseVoice** | English, Chinese, Japanese, Korean and Cantonese, including mixed-language meetings |
+| **Paraformer-large** | Fast, low-memory transcription for Chinese meetings |
+| **Fun-ASR-Nano** | Applying your hotwords, such as names and project codes, during transcription. Uses about 2 GB of memory |
+| **Parakeet-TDT 0.6B v2** | English-only meetings, with automatic punctuation and capitalization |
 | **Apple Speech** | macOS 26+: the system's on-device recognizer for English or Chinese, with language assets managed by macOS |
 
 Speaker separation always uses Tingo's own voice model, whichever recognizer you pick.
@@ -120,7 +126,9 @@ Speaker separation always uses Tingo's own voice model, whichever recognizer you
 
 Download `Tingo_x.y.z_aarch64.dmg` from [Releases](https://github.com/tancheng33/tingo/releases/latest) and drag it into Applications. It runs on Apple silicon Macs (M1 and later) with macOS 13+; recording system audio needs macOS 15+.
 
-A short tour on first launch downloads the speech model, test-records 3 seconds to check permissions, connects an LLM and shows a built-in sample meeting. The speech models are a one-time download of a few hundred MB (from GitHub and ModelScope, resumable); after that, recognition works fully offline.
+A short tour on first launch downloads X-ASR zh-en and the models for voice activity detection and speaker separation. The one-time download is about 644 MB from Hugging Face and GitHub or 645 MB via the China mirror. Downloads can resume after an interruption. Transcription then works fully offline.
+
+The tour also checks permissions with a three-second recording, helps you connect an LLM and opens a sample meeting.
 
 Official releases are Developer ID-signed and Apple-notarized: open the DMG and drag Tingo into Applications, with no right-click workaround or `xattr` command. Builds made from source are not notarized.
 
@@ -184,7 +192,7 @@ The config file is `~/.config/tingo/config.toml`; the environment variables `TIN
 Recording ─┬─ system audio (ScreenCaptureKit) ─┐
            └─ microphone ──────────────────────┴─ 16 kHz mono, chunked at pauses while recording
                                                     │
-         VAD → speech recognition (SenseVoice / Paraformer / Fun-ASR-Nano / Apple Speech) → punctuation → CAM++ voiceprints
+         VAD → speech recognition (X-ASR zh-en on desktop by default) → punctuation if needed → CAM++ voiceprints
                                                     │
                  spectral clustering separates speakers (once per meeting, so labels stay consistent)
                                                     │
@@ -195,7 +203,7 @@ Recording ─┬─ system audio (ScreenCaptureKit) ─┐
 
 A few details:
 
-- **Desktop app**: a Tauri shell around a Rust core. [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) runs the FunASR models locally; speaker clustering was ported from the Python version and matches it on 93.6% of seconds. Notes on choosing between 8 recognition engines: [`spike/sherpa/RESULTS.md`](spike/sherpa/RESULTS.md) (in Chinese).
+- **The desktop app** uses a Tauri shell and a Rust core. [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) runs X-ASR zh-en locally. Speaker clustering was ported from the Python version and matches it on 93.6% of seconds. See the [earlier comparison of eight recognition engines](spike/sherpa/RESULTS.md) (in Chinese).
 - **Speaker echo**: with speakers instead of headphones, the microphone picks up the other side again. Tingo ducks the microphone while the system audio has speech and uses it when the other side is quiet; when both talk at once, the local side is drowned out. **Headphones work best.**
 - **Metadata isn't left to the model**: the date, duration and participants in the minutes are filled in by the program; the model only writes the content, so it can't make them up.
 - **Reasoning models**: the thinking of DeepSeek-R1, Qwen3 and similar models is filtered out of the minutes.
@@ -205,7 +213,7 @@ A few details:
 | | Tingo | Cloud services (Otter, Fireflies, Feishu Minutes…) | Open-source assistants (Meetily…) |
 |---|---|---|---|
 | Where recordings live | Only on your Mac | Uploaded to the cloud | On your machine |
-| Chinese recognition | FunASR, built for Chinese | Varies | Mostly Whisper / Parakeet, English-first |
+| Chinese recognition | X-ASR zh-en by default, with optional FunASR models | Varies | Mostly Whisper / Parakeet, English-first |
 | Recording online meetings | Captures system audio directly, no virtual audio device | Usually a bot that joins the call, or their own platform | Supported |
 | LLM for the minutes | Your choice, can be fully local | Chosen by the platform | Your choice |
 | Tracing conclusions to quotes | Every line timestamped; fishbone citations verified | Partial | — |
@@ -229,7 +237,7 @@ Any OpenAI-compatible API (OpenAI, Gemini, DeepSeek, Qwen, Kimi, Zhipu, local Ol
 Yes, by voice. Rename a speaker and the minutes are regenerated with the new names.
 
 **Which languages does it understand?**
-With SenseVoice: English, Chinese, Japanese, Korean and Cantonese, including mixed-language meetings. The app interface is in English or Chinese, and the minutes can be written in English or Chinese regardless of the meeting's language.
+The default desktop model, X-ASR zh-en, recognizes English and Chinese in the same meeting without changing language settings. For Japanese, Korean or Cantonese, choose SenseVoice. You can write the minutes in English or Chinese regardless of the meeting's language.
 
 **Does it run on Windows or Linux?**
 The desktop app is macOS-only (Apple silicon) for now. The command-line version records the microphone on Linux; on Windows, record with the meeting app and import the file.
@@ -237,7 +245,7 @@ The desktop app is macOS-only (Apple silicon) for now. The command-line version 
 ## Known limitations
 
 - The desktop app is macOS-only (Apple silicon); recording system audio needs macOS 15+. The command line records only the microphone on Linux.
-- When people talk over each other or have similar voices, speakers may be mixed up; rename them on the meeting page and regenerate the minutes.
+- Overlapping or similar voices can confuse speaker detection. Correct individual lines in **Transcript** and regenerate the minutes.
 - With speakers, echo handling ducks the microphone rather than truly cancelling echo, so a word or two may be misrecognized at speaker changes.
 
 ## Roadmap
@@ -273,6 +281,7 @@ Issues and pull requests are welcome, in English or Chinese.
 
 ## Acknowledgements
 
+- [X-ASR zh-en](https://huggingface.co/GilgameshWind/X-ASR-zh-en) for English and Chinese transcription
 - [FunASR](https://github.com/modelscope/FunASR): speech recognition, VAD, punctuation and speaker models
 - [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx): local inference in the desktop app
 - [Tauri](https://tauri.app), [Excalidraw](https://excalidraw.com)

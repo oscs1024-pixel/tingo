@@ -16,6 +16,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::ServeFile;
@@ -62,6 +63,9 @@ pub struct Job {
     pub finished_at: f64,
     /// 合并任务：正在被合并的那几场会议。合并完它们会被移走，期间不能改名、删除、重新生成纪要
     pub merging: Vec<String>,
+    /// 「接着录」已保存的录音时长；elapsed 始终是本次任务的用时。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_ms: Option<u64>,
 }
 
 fn write_minutes_draft(dir: &Path, text: &str) -> std::io::Result<()> {
@@ -141,6 +145,7 @@ pub struct AppState {
     /// 当前加载的识别引擎；切换模型（或 Fun-ASR-Nano 的热词变了）时换掉
     engine: Mutex<Option<Arc<Engine>>>,
     engine_lock: Mutex<()>,
+    speaker_edits: Mutex<()>,
     /// 进行中和刚结束（还没被界面收起）的任务
     jobs: Mutex<Vec<Job>>,
     recording: Mutex<Option<Live>>,
@@ -186,6 +191,11 @@ fn not_found() -> ApiError {
 }
 
 impl AppState {
+    /// 桌面端关窗时同步查询。录音任务早于录音组件登记，也覆盖停止后的保存和转写。
+    pub fn has_active_jobs(&self) -> bool {
+        self.jobs.lock().unwrap().iter().any(Job::busy)
+    }
+
     pub fn new(opt: Options) -> Shared {
         let s = Self::with_auto_minutes(opt, true);
         s.keep_active_while_busy();
@@ -200,7 +210,7 @@ impl AppState {
             let mut held = None;
             while let Some(s) = state.upgrade() {
                 let recording = s.recording.lock().unwrap().is_some();
-                let busy = recording || s.jobs.lock().unwrap().iter().any(Job::busy);
+                let busy = recording || s.has_active_jobs();
                 drop(s);
                 if busy != held.is_some() {
                     held = busy.then(crate::platform::StayActive::start);
@@ -219,6 +229,7 @@ impl AppState {
             auto_minutes,
             engine: Mutex::new(None),
             engine_lock: Mutex::new(()),
+            speaker_edits: Mutex::new(()),
             jobs: Mutex::new(Vec::new()),
             recording: Mutex::new(None),
             update: Mutex::new(None),
@@ -229,7 +240,7 @@ impl AppState {
     pub fn prepare_app_update(self: &Arc<Self>) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, String> {
         let guard = self.storage_gate.clone().try_write_owned()
             .map_err(|_| "正在处理请求或切换目录，请稍后再更新 / Work is in progress; try again shortly".to_string())?;
-        if self.jobs.lock().unwrap().iter().any(Job::busy) {
+        if self.has_active_jobs() {
             return Err("请先结束录音，并等待转写、纪要及下载任务完成 / Finish recording and wait for active tasks before updating".into());
         }
         Ok(guard)
@@ -237,6 +248,34 @@ impl AppState {
 
     fn root(&self) -> PathBuf {
         self.root.lock().unwrap().clone()
+    }
+
+    /// 桌面启动时在单独的线程里调用，逐场恢复未合成的音轨，不阻塞服务启动。
+    pub fn recover_recordings(&self) {
+        let root = self.root();
+        let pending = record::interrupted(&root);
+        if pending.is_empty() { return; }
+        // 旧版本的录音组件可能仍在追加，等待一小段时间再核对长度和修改时间。
+        std::thread::sleep(Duration::from_secs(1));
+        for part in pending {
+            let Some(folder) = part.dir.file_name().and_then(|s| s.to_str()) else { continue };
+            let job = Job::new("recover", folder, "saving");
+            {
+                // 登记后即受任务锁保护，混音期间无需占用存储目录锁。
+                let _guard = self.storage_gate.blocking_read();
+                if self.root() != root { return; }
+                if !meetings::is_meeting_folder(folder) || !part.unchanged() || self.start_job(job.clone()).is_err() {
+                    continue;
+                }
+            }
+            match part.recover() {
+                Ok(()) => self.update(&job.id, |j| {
+                    j.state = "done".into();
+                    j.finished_at = now();
+                }),
+                Err(e) => self.fail(&job.id, e.to_string()),
+            }
+        }
     }
 
     fn config(&self) -> Config {
@@ -269,10 +308,10 @@ impl AppState {
         if let Some(e) = current() {
             return Ok(e);
         }
-        if !paths.base_ready() || !paths.asr_ready(kind) {
+        if !paths.ready_for(kind) {
             return Err(tr(
-                "识别模型还没有下载，先在首页下载（约 330 MB）",
-                "The speech recognition model isn't downloaded yet. Download it on the home page first (about 330 MB)",
+                "识别模型还没有下载，请先在首页下载",
+                "Download the speech recognition model on the home page first.",
             )
             .into());
         }
@@ -751,6 +790,9 @@ fn spawn_job(state: &Shared, id: &str, work: impl FnOnce(&AppState, &str) -> Res
 
 async fn env(State(s): State<Shared>) -> Json<Value> {
     let cfg = s.config();
+    let paths = s.model_paths();
+    let active = paths.active();
+    let model = models::catalog().into_iter().find(|m| m.kind == active).expect("registered ASR model");
     let s2 = s.clone();
     let llm_ready = !cfg.llm.api_key.is_empty()
         || tokio::task::spawn_blocking(move || summarize::is_ollama(&s2.config().llm))
@@ -763,11 +805,11 @@ async fn env(State(s): State<Shared>) -> Json<Value> {
         "ffmpeg": true, // 桌面版不需要 ffmpeg
         "merge": true,  // 能合并会议、接着录；界面按这个决定显不显示入口（Python 版后端没有）
         "system_audio": system_audio_supported(&s.opt.recorder_bin),
-        "model_cached": s.model_paths().base_ready() && s.model_paths().asr_ready(s.model_paths().active()),
-        "asr_model": models::catalog().iter().find(|m| m.kind == s.model_paths().active()).map(|m| m.name),
+        "model_cached": paths.ready_for(active),
+        "asr_model": model.name,
         "models_downloadable": true, // 桌面版：模型在界面里下载（Python 版首次转写时自动下载，没有这个字段）
-        "models_size_mb": models::total_size(models::Source::Github) / 1_000_000,
-        "models_size_mb_cn": models::total_size(models::Source::Cn) / 1_000_000,
+        "models_size_mb": models::size_mb(&paths, &model, models::Source::Github),
+        "models_size_mb_cn": models::size_mb(&paths, &model, models::Source::Cn),
         "model_loaded": s.engine_loaded(),
         "llm_ready": llm_ready,
         "llm_model": cfg.llm.model,
@@ -1110,6 +1152,13 @@ async fn list_meetings(State(s): State<Shared>) -> Json<Value> {
 }
 
 
+// 对同一份原始字节取版本号和解析，保证客户端选中的句子对应这次读取的转写。
+fn speaker_snapshot(dir: &Path) -> std::io::Result<(Transcript, String)> {
+    let bytes = std::fs::read(dir.join(TRANSCRIPT_JSON))?;
+    let transcript = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+    Ok((transcript, Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()))
+}
+
 fn meeting_json(dir: &Path) -> Value {
     let info = meetings::summary(dir);
     let mut data = serde_json::to_value(&info).unwrap();
@@ -1121,24 +1170,26 @@ fn meeting_json(dir: &Path) -> Value {
     data["marks"] = json!(meetings::read_marks(dir));
     data["turns"] = json!([]);
     data["speaker_list"] = json!([]);
-    if let Ok(tr) = Transcript::load(&dir.join(TRANSCRIPT_JSON)) {
+    if let Ok((tr, revision)) = speaker_snapshot(dir) {
         let order = tr.speakers_in_order();
+        data["transcript_revision"] = revision.into();
         data["speaker_list"] = order
             .iter()
             .enumerate()
-            .map(|(i, &s)| json!({"index": i, "name": tr.name_of(s), "custom": tr.speaker_names.contains_key(&s)}))
+            .map(|(i, &s)| json!({"id": s, "index": i, "name": tr.name_of(s), "custom": tr.speaker_names.contains_key(&s)}))
             .collect();
-        let index_of: BTreeMap<String, usize> = order
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| (tr.name_of(s), i))
-            .collect();
-        // 原话按短段落给界面：一个人连着说很久也不会是一整块
+        let index_of: BTreeMap<usize, usize> = order.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+        // 每段保留原始句子的下标和时间，便于逐句试听和更正说话人。
         data["turns"] = tr
-            .paragraphs()
+            .indexed_paragraphs()
             .into_iter()
-            .map(|t| {
-                json!({"speaker": t.speaker, "color": index_of.get(&t.speaker).copied().unwrap_or(0),
+            .map(|(range, t)| {
+                let speaker = tr.sentences[range.start].speaker;
+                let clips: Vec<_> = range.map(|i| {
+                    let s = &tr.sentences[i];
+                    json!({"index": i, "start_ms": s.start_ms, "end_ms": s.end_ms, "text": s.text})
+                }).collect();
+                json!({"speaker": t.speaker, "color": index_of[&speaker], "clips": clips,
                        "start_ms": t.start_ms, "ts": fmt_ts(t.start_ms), "text": t.text})
             })
             .collect();
@@ -1239,7 +1290,7 @@ async fn change_storage(State(s): State<Shared>, Json(r): Json<StorageDirectoryR
     if config::env_var("ROOT").is_some() {
         return Err(bad(tr("存储目录由启动环境变量指定，无法在界面修改", "The storage folder is set by an environment variable")));
     }
-    if s.jobs.lock().unwrap().iter().any(Job::busy) {
+    if s.has_active_jobs() {
         return Err(ApiError(StatusCode::CONFLICT, tr("有任务正在进行，请完成录音、转写或纪要生成后再切换目录", "Wait for recording, transcription and other tasks to finish before switching folders").into()));
     }
     tokio::task::spawn_blocking(move || {
@@ -1368,6 +1419,34 @@ async fn get_audio(
 #[derive(Deserialize)]
 struct SpeakersReq {
     names: Vec<String>,
+    revision: Option<String>, // 兼容只传名字的旧客户端
+}
+
+#[derive(Deserialize)]
+struct AssignSpeakerReq {
+    revision: String,
+    source_id: usize,
+    indices: Vec<usize>,
+    target_id: Option<usize>,
+    new_name: Option<String>,
+}
+
+// 所有改名和归属变化共用一把锁，防止两个窗口都通过版本判断后互相覆盖。
+fn edit_speakers(
+    s: &AppState,
+    id: &str,
+    revision: Option<&str>,
+    edit: impl FnOnce(&mut Transcript) -> ApiResult<()>,
+) -> ApiResult<Json<Value>> {
+    let _guard = s.speaker_edits.lock().unwrap();
+    let dir = s.idle_folder(id)?;
+    let (mut transcript, current) = speaker_snapshot(&dir).map_err(|_| bad(tr("还没有转写", "No transcript yet")))?;
+    if revision.is_some_and(|rev| rev != current) {
+        return Err(ApiError(StatusCode::CONFLICT, tr("转写已更新，请重新打开会议再修改", "Transcript changed. Reopen the meeting and try again.").into()));
+    }
+    edit(&mut transcript)?;
+    meetings::save_transcript(&transcript, &dir).map_err(|e| bad(e.to_string()))?;
+    Ok(Json(meeting_json(&dir)))
 }
 
 async fn put_speakers(
@@ -1375,17 +1454,47 @@ async fn put_speakers(
     UrlPath(id): UrlPath<String>,
     Json(r): Json<SpeakersReq>,
 ) -> ApiResult<Json<Value>> {
-    let dir = s.folder(&id)?;
-    let mut tr = Transcript::load(&dir.join(TRANSCRIPT_JSON)).map_err(|_| bad(tr("还没有转写", "No transcript yet")))?;
-    tr.speaker_names = tr
-        .speakers_in_order()
-        .into_iter()
-        .zip(r.names)
-        .filter(|(_, n)| !n.trim().is_empty())
-        .map(|(spk, n)| (spk, n.trim().to_string()))
-        .collect();
-    meetings::save_transcript(&tr, &dir).map_err(|e| bad(e.to_string()))?;
-    Ok(Json(meeting_json(&dir)))
+    edit_speakers(&s, &id, r.revision.as_deref(), |t| {
+        t.speaker_names = t.speakers_in_order().into_iter().zip(r.names)
+            .filter(|(_, n)| !n.trim().is_empty())
+            .map(|(spk, n)| (spk, n.trim().to_string()))
+            .collect();
+        Ok(())
+    })
+}
+
+async fn assign_speaker(
+    State(s): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    Json(r): Json<AssignSpeakerReq>,
+) -> ApiResult<Json<Value>> {
+    edit_speakers(&s, &id, Some(&r.revision), |t| {
+        if r.indices.is_empty() || r.indices.iter().any(|&i| {
+            t.sentences.get(i).is_none_or(|line| line.speaker != r.source_id)
+        }) {
+            return Err(bad(tr("请选择同一位说话人的有效片段", "Select valid clips from one speaker.")));
+        }
+        let order = t.speakers_in_order();
+        let target = match (r.target_id, r.new_name.as_deref().map(str::trim)) {
+            (Some(id), None) if id != r.source_id && order.contains(&id) => id,
+            (None, Some(name)) if !name.is_empty() && name.chars().count() <= 40 && !name.contains(['\r', '\n']) => {
+                if order.iter().any(|&id| t.name_of(id) == name) {
+                    return Err(bad(tr("已有同名说话人，请从列表中选择", "This name already exists. Select it from the list.")));
+                }
+                let id = (0..).find(|i| !order.contains(i)).unwrap();
+                t.speaker_names.insert(id, name.to_owned());
+                id
+            }
+            _ => return Err(bad(tr("请选择其他说话人或输入新名字", "Select a different speaker or enter a new name."))),
+        };
+        for &i in &r.indices {
+            t.sentences[i].speaker = target;
+        }
+        if !t.sentences.iter().any(|line| line.speaker == r.source_id) {
+            t.speaker_names.remove(&r.source_id);
+        }
+        Ok(())
+    })
 }
 
 #[derive(Deserialize)]
@@ -1744,12 +1853,14 @@ async fn record_start(State(s): State<Shared>, Json(r): Json<RecordReq>) -> ApiR
     let engine = s.engine().map_err(bad)?; // 边录边转需要模型；没下载就先提示下载
     let system = r.system && system_audio_supported(&s.opt.recorder_bin);
     // 接着录：先确认原来那场还在、有录音可接；用文件夹的本名，后面合并时按它找
+    let mut prior_ms = None;
     let continue_of = match r.continue_of.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => {
             let orig = s.folder(id)?;
             if meetings::find_audio(&orig).is_none() {
                 return Err(bad(tr("这场会议没有录音，没法接着录", "This meeting has no recording to continue")));
             }
+            prior_ms = meetings::recording_ms(&orig, Transcript::load(&orig.join(TRANSCRIPT_JSON)).ok().as_ref());
             Some(orig.file_name().unwrap().to_string_lossy().into_owned())
         }
         None => None,
@@ -1759,6 +1870,7 @@ async fn record_start(State(s): State<Shared>, Json(r): Json<RecordReq>) -> ApiR
     let mut job = Job::new("record", &name, "recording");
     // 原来那场在录音期间不能删、不能改名、不能另外处理
     job.merging = continue_of.iter().cloned().collect();
+    job.prior_ms = prior_ms;
     s.start_job(job.clone())?;
     let recorder = match Recorder::start(&s.opt.recorder_bin, &dir, system, r.mic) {
         Ok(rec) => rec,
@@ -2416,8 +2528,10 @@ async fn list_asr_models(State(s): State<Shared>) -> Json<Value> {
                 "id": m.kind.id(),
                 "name": m.name,
                 "desc": m.desc,
-                "size_mb": m.size / 1_000_000,
-                "ready": paths.asr_ready(m.kind),
+                "size_mb": models::size_mb(&paths, m, models::Source::Github),
+                "size_mb_cn": models::size_mb(&paths, m, models::Source::Cn),
+                "default": m.kind == AsrKind::DEFAULT,
+                "ready": paths.ready_for(m.kind),
                 "active": m.kind == active,
             });
             if m.kind == AsrKind::AppleSpeech {
@@ -2478,8 +2592,13 @@ async fn download_model(
 ) -> ApiResult<Json<Job>> {
     let kind = model_kind(&id)?;
     let source = download_source(body)?;
+    start_model_download(s, kind, source, false)
+}
+
+/// 首页和设置共用下载流程；首页下载完成后预加载，方便直接试录。
+fn start_model_download(s: Shared, kind: AsrKind, source: models::Source, preload: bool) -> ApiResult<Json<Job>> {
     let paths = s.model_paths();
-    if kind != AsrKind::AppleSpeech && paths.base_ready() && paths.asr_ready(kind) {
+    if (preload || kind != AsrKind::AppleSpeech) && paths.ready_for(kind) {
         return Err(bad(tr("这个模型已经下载好了", "This model is already downloaded")));
     }
     let job = Job::new("models", kind.id(), "downloading");
@@ -2496,6 +2615,7 @@ async fn download_model(
             })
         })?;
         paths.set_active(kind).map_err(|e| e.to_string())?;
+        if preload { st.engine()?; }
         Ok(())
     });
     Ok(Json(job))
@@ -2504,13 +2624,13 @@ async fn download_model(
 async fn use_model(State(s): State<Shared>, UrlPath(id): UrlPath<String>) -> ApiResult<Json<Value>> {
     let kind = model_kind(&id)?;
     let paths = s.model_paths();
-    if !paths.asr_ready(kind) {
+    if !paths.ready_for(kind) {
         return Err(bad(tr("这个模型还没有下载", "This model isn't downloaded yet")));
     }
     if kind == AsrKind::AppleSpeech {
         let bin = s.opt.recorder_bin.clone(); let lang = s.config().asr_language;
         let status = tokio::task::spawn_blocking(move || crate::apple_speech::status(&bin, &lang)).await.map_err(|e| bad(e.to_string()))?.map_err(bad)?;
-        if !status.available || !status.ready || !paths.base_ready() { return Err(bad("请先检查／安装模型 / Check and install models first")); }
+        if !status.available || !status.ready { return Err(bad("请先检查／安装模型 / Check and install models first")); }
     }
     paths.set_active(kind).map_err(|e| bad(e.to_string()))?;
     // 下次转写时按新模型加载；正在进行的转写用的还是旧引擎，不受影响
@@ -2538,20 +2658,8 @@ async fn delete_model(State(s): State<Shared>, UrlPath(id): UrlPath<String>) -> 
 
 async fn download_models(State(s): State<Shared>, body: Option<Json<DownloadReq>>) -> ApiResult<Json<Job>> {
     let source = download_source(body)?;
-    if s.model_paths().ready() {
-        return Err(bad(tr("模型已经下载好了", "The models are already downloaded")));
-    }
-    let job = Job::new("models", "", "downloading");
-    s.start_job(job.clone())?;
-    spawn_job(&s, &job.id, move |st, id| {
-        models::ensure(&st.model_paths(), source, |done, total| {
-            st.update(id, |j| {
-                j.stage = format!("{:.0} / {:.0} MB", done as f64 / 1e6, total as f64 / 1e6)
-            })
-        })?;
-        st.engine().map(|_| ())
-    });
-    Ok(Json(job))
+    let kind = s.model_paths().active();
+    start_model_download(s, kind, source, true)
 }
 
 // ---------- 检查更新（桌面版） ----------
@@ -2682,6 +2790,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/storage/progress", get(storage_progress))
         .route("/api/storage/cleanup", post(post_cleanup))
         .route("/api/meetings/{id}/speakers", put(put_speakers))
+        .route("/api/meetings/{id}/speakers/assign", put(assign_speaker))
         .route("/api/meetings/{id}/minutes", put(put_minutes))
         .route("/api/meetings/{id}/minutes/history", get(get_minutes_history))
         .route("/api/meetings/{id}/minutes/history/{version}", delete(delete_minutes_history))
@@ -2825,6 +2934,27 @@ mod tests {
         (state, root, trash)
     }
 
+    #[test]
+    fn closing_keeps_recording_and_pending_work_alive() {
+        let (s, root, _) = test_state("close-recording");
+        assert!(!s.has_active_jobs());
+        let job = Job::new("record", "meeting", "recording");
+        s.start_job(job.clone()).unwrap();
+        // 录音组件还在启动时，Live 尚未创建，也应拦住关窗。
+        assert!(s.has_active_jobs());
+        for state in ["saving", "finalizing", "transcribing", "merging", "summarizing"] {
+            s.update(&job.id, |j| j.state = state.into());
+            assert!(s.has_active_jobs());
+        }
+        let next = Job::new("record", "second", "recording");
+        s.start_job(next.clone()).unwrap();
+        s.update(&job.id, |j| j.state = "done".into());
+        assert!(s.has_active_jobs());
+        s.update(&next.id, |j| j.state = "error".into());
+        assert!(!s.has_active_jobs());
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
     #[tokio::test]
     async fn update_install_excludes_active_jobs_and_new_requests() {
         let (s, root, _) = test_state("install-update");
@@ -2839,6 +2969,24 @@ mod tests {
         assert!(s.prepare_app_update().is_err());
         drop(install);
         assert!(s.storage_gate.try_read().is_ok());
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn desktop_startup_recovers_only_interrupted_recordings() {
+        let (s, root, _) = test_state("recover");
+        for folder in ["2026-11-04_1400_cut", "2026-11-04_1401_busy", "Other"] {
+            let dir = root.join(folder);
+            std::fs::create_dir(&dir).unwrap();
+            record::write_wav16(&dir.join("system.wav"), &vec![0.5; crate::asr::SR]).unwrap();
+        }
+        mark_busy(&s, "2026-11-04_1401_busy");
+        s.recover_recordings();
+        assert_eq!(meetings::list(&root).len(), 1);
+        assert_eq!(meetings::list(&root)[0].id, "2026-11-04_1400_cut");
+        assert!(meetings::list(&root)[0].interrupted);
+        assert!(!root.join("Other/录音.wav").exists());
+        assert!(s.jobs.lock().unwrap().iter().any(|j| j.kind == "recover" && j.state == "done"));
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
@@ -2987,12 +3135,30 @@ mod tests {
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
+    #[tokio::test]
+    async fn new_install_advertises_one_bilingual_default() {
+        let (s, root, _) = test_state("default-asr");
+        let list = list_asr_models(State(s.clone())).await.0;
+        assert_eq!(list["active"], "x-asr");
+        let models = list["models"].as_array().unwrap();
+        assert_eq!(models.iter().filter(|m| m["default"] == true).count(), 1);
+        let first = &models[0];
+        assert_eq!(first["name"], "X-ASR zh-en");
+        assert_eq!(first["default"], true);
+        assert_eq!(first["active"], true);
+        assert_eq!(first["ready"], false);
+        assert_eq!(first["size_mb"], 644);
+        assert_eq!(first["size_mb_cn"], 645);
+        assert!(use_model(State(s.clone()), UrlPath("x-asr".into())).await.is_err());
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn apple_model_status_switch_and_unavailable() {
         let (s, root, _) = test_state("apple-models");
         let paths = s.model_paths();
-        for p in paths.base().into_iter().chain(paths.asr_files(AsrKind::Paraformer)) {
+        for p in paths.required_files(AsrKind::Paraformer) {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, "test").unwrap();
         }
@@ -3034,6 +3200,59 @@ mod tests {
             Ok(v) => panic!("expected an error, got {v:?}"),
             Err(ApiError(code, _)) => code,
         }
+    }
+
+    #[tokio::test]
+    async fn speaker_edits_follow_clip_indices_and_reject_stale_or_busy_writes() {
+        use crate::transcript::Sentence;
+        let (s, root, _) = test_state("speaker-edits");
+        let id = "2026-10-01_0900_周会";
+        let dir = meeting(&root, id, &[]);
+        let transcript = Transcript {
+            source: "会议.wav".into(),
+            duration_ms: 9000,
+            speaker_names: [(4, "小王".to_owned()), (2, "小王".to_owned())].into(),
+            sentences: [4, 4, 2, 4].into_iter().enumerate().map(|(i, speaker)| Sentence {
+                speaker, start_ms: i as u64 / 2 * 1000, end_ms: (i as u64 + 1) * 1000, text: format!("第{i}句。"),
+            }).collect(),
+        };
+        meetings::save_transcript(&transcript, &dir).unwrap();
+        std::fs::write(dir.join(MINUTES), "原纪要").unwrap();
+        let before = meeting_json(&dir);
+        let turns = before["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0]["color"], 0);
+        assert_eq!(turns[1]["color"], 1);
+        assert_eq!(turns[0]["clips"][1]["index"], 1);
+        let request = |revision: &Value, source_id, indices, target_id, new_name| {
+            assign_speaker(State(s.clone()), UrlPath(id.into()), Json(AssignSpeakerReq {
+                source_id, indices, target_id, new_name, revision: revision.as_str().unwrap().to_owned(),
+            }))
+        };
+        let revision = &before["transcript_revision"];
+        for indices in [vec![], vec![1, 2], vec![99]] {
+            assert_eq!(status(request(revision, 4, indices, Some(2), None).await), StatusCode::BAD_REQUEST);
+        }
+        // 两句时间相同，改第一句仍只影响它。说话人的展示顺序和原始 ID 不同。
+        let split = request(revision, 4, vec![0], None, Some(" 小林 ".into())).await.unwrap().0;
+        assert_eq!(split["speakers"], json!(["小林", "小王", "小王"]));
+        assert_eq!(split["speaker_list"][1]["id"], 4);
+        assert_eq!(status(request(revision, 4, vec![1], Some(2), None).await), StatusCode::CONFLICT);
+        let merged = request(&split["transcript_revision"], 4, vec![1, 3], Some(2), None).await.unwrap().0;
+        assert_eq!(merged["speakers"], json!(["小林", "小王"]));
+        assert_eq!(merged["turns"].as_array().unwrap().len(), 2);
+        let saved = Transcript::load(&dir.join(TRANSCRIPT_JSON)).unwrap();
+        assert_eq!(saved.duration_ms, transcript.duration_ms);
+        assert_eq!(saved.speaker_names.len(), 2);
+        assert_eq!(saved.sentences.iter().map(|x| x.speaker).collect::<Vec<_>>(), [0, 2, 2, 2]);
+        for (a, b) in saved.sentences.iter().zip(&transcript.sentences) {
+            assert_eq!((a.start_ms, a.end_ms, &a.text), (b.start_ms, b.end_ms, &b.text));
+        }
+        assert!(std::fs::read_to_string(dir.join(meetings::TRANSCRIPT_MD)).unwrap().contains("说话人 2 位"));
+        assert_eq!(std::fs::read_to_string(dir.join(MINUTES)).unwrap(), "原纪要");
+        mark_busy(&s, id);
+        assert_eq!(status(request(&merged["transcript_revision"], 2, vec![1], Some(0), None).await), StatusCode::CONFLICT);
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     #[test]

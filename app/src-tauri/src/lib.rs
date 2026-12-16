@@ -72,6 +72,8 @@ fn start_backend(app: &tauri::App, state: Arc<Backend>) -> Result<(), String> {
         sample_dir: resources.join("sample"),
     };
     let engine = server::AppState::new(opt);
+    let recovery = engine.clone();
+    std::thread::spawn(move || recovery.recover_recordings());
     *state.engine.lock().unwrap() = Some(engine.clone());
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -98,10 +100,47 @@ fn start_backend(app: &tauri::App, state: Arc<Backend>) -> Result<(), String> {
     Ok(())
 }
 
+/// 录音和后台任务与窗口共用一个进程。只拦主窗口的关闭请求，不拦显式退出和更新重启。
+#[cfg(desktop)]
+fn handle_window_event<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    event: tauri::RunEvent,
+    busy: impl FnOnce() -> bool,
+) {
+    #[cfg(target_os = "macos")]
+    if let tauri::RunEvent::Reopen { .. } = event {
+        // 点击程序坞里的 Tingo，恢复原窗口及其录音工作台。
+        let _ = app.show();
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+        return;
+    }
+    let tauri::RunEvent::WindowEvent {
+        label, event: tauri::WindowEvent::CloseRequested { api, .. }, ..
+    } = event else { return };
+    if label != "main" || !busy() {
+        return;
+    }
+    // 先保住录音。即使隐藏或最小化失败，也不要销毁最后一个窗口。
+    api.prevent_close();
+    #[cfg(target_os = "macos")]
+    if app.hide().is_ok() {
+        return;
+    }
+    // Windows 保留任务栏入口；macOS 隐藏失败也可以最小化到程序坞。
+    if let Some(window) = app.get_webview_window(&label) {
+        if let Err(err) = window.minimize() {
+            eprintln!("最小化窗口失败：{err}");
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let backend = Arc::new(Backend::default());
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(backend.clone())
         .manage(Arc::new(updater::NativeUpdater::default()))
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -112,6 +151,39 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("启动纪要失败");
+    #[cfg(desktop)]
+    app.run(|app, event| {
+        handle_window_event(app, event, || {
+            let backend = app.state::<Arc<Backend>>();
+            let engine = backend.engine.lock().unwrap();
+            engine.as_ref().is_some_and(|s| s.has_active_jobs())
+        });
+    });
+    #[cfg(not(desktop))]
+    app.run(|_, _| {});
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn close_keeps_busy_main_window_and_exits_when_idle() {
+        let app = tauri::test::mock_app();
+        let main = tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let closes = Arc::new(AtomicUsize::new(0));
+        let count = closes.clone();
+        app.run(move |app, event| {
+            if let tauri::RunEvent::Ready = event {
+                // 第一次有录音，应保留同一扇窗口，否则第二次请求不会送达。
+                main.close().unwrap();
+                main.close().unwrap();
+            }
+            handle_window_event(app, event, || count.fetch_add(1, Ordering::SeqCst) == 0);
+        });
+        assert_eq!(closes.load(Ordering::SeqCst), 2);
+    }
 }

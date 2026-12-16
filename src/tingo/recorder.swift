@@ -422,6 +422,21 @@ for sig in [SIGINT, SIGTERM] {
     stopSources.append(src)
 }
 
+// 桌面 App 崩溃或被强退时也要停止采集、补齐 WAV 文件头。命令行直接调用不受影响。
+var parentExit: DispatchSourceProcess?
+if let pidText = ProcessInfo.processInfo.environment["TINGO_RECORDER_PARENT_PID"],
+   let pid = pid_t(pidText) {
+    guard getppid() == pid else { exit(0) }
+    let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+    source.setRegistrationHandler {
+        // 注册是异步的，父进程也可能恰好在前一次检查之后退出。
+        if getppid() != pid { kill(getpid(), SIGINT) }
+    }
+    source.setEventHandler { kill(getpid(), SIGINT) }
+    source.resume()
+    parentExit = source
+}
+
 Task {
     do {
         try await recorder.start()

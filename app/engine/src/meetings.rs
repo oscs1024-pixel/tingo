@@ -27,6 +27,10 @@ pub const AUDIO_EXTS: [&str; 10] = [
 static FOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})_(.+)$").unwrap());
 
+pub(crate) fn is_meeting_folder(name: &str) -> bool {
+    FOLDER.is_match(name)
+}
+
 pub fn default_root() -> PathBuf {
     if let Some(p) = crate::config::env_var("ROOT") {
         return PathBuf::from(p);
@@ -65,8 +69,47 @@ pub fn new_folder(root: &Path, title: &str, when: NaiveDateTime) -> PathBuf {
 }
 
 pub fn save_transcript(tr: &Transcript, dir: &Path) -> std::io::Result<()> {
-    tr.save(&dir.join(TRANSCRIPT_JSON))?;
-    std::fs::write(dir.join(TRANSCRIPT_MD), tr.to_markdown())
+    // 暂存到独立子目录，不和清理残留文件的任务争用 *.tmp。JSON 是最终提交点。
+    use std::fs;
+    use std::io::{Error, ErrorKind};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
+    let staging = loop {
+        let key = NEXT_SAVE.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".transcript-{}-{key}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let mut keep_backup = false;
+    let result = (|| {
+        let json = staging.join(TRANSCRIPT_JSON);
+        let markdown = staging.join(TRANSCRIPT_MD);
+        let backup = staging.join("previous.md");
+        let dest = dir.join(TRANSCRIPT_MD);
+        tr.save(&json)?;
+        fs::write(&markdown, tr.to_markdown())?;
+        let had_markdown = match fs::symlink_metadata(&dest) {
+            Ok(m) if m.is_file() => { fs::copy(&dest, &backup)?; true }
+            Ok(_) => return Err(Error::other(format!("Expected a regular file: {}", dest.display()))),
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        fs::rename(markdown, &dest)?;
+        if let Err(error) = fs::rename(json, dir.join(TRANSCRIPT_JSON)) {
+            let rollback = if had_markdown { fs::rename(backup, &dest) } else { fs::remove_file(&dest) };
+            if let Err(e) = rollback {
+                keep_backup = true;
+                return Err(Error::other(format!("{error}. Rollback failed: {e}. Files retained in {}", staging.display())));
+            }
+            return Err(error);
+        }
+        Ok(())
+    })();
+    if !keep_backup { let _ = fs::remove_dir_all(staging); }
+    result
 }
 
 pub fn find_audio(dir: &Path) -> Option<PathBuf> {
@@ -466,6 +509,26 @@ pub fn restore_deleted(root: &Path, batch: &str, id: &str) -> std::io::Result<Pa
     Ok(dest)
 }
 
+/// 中断后恢复的 WAV 和刚接好的会议可能还没有转写。只读 WAV 文件头和文件大小
+/// 或合并时按采样数记下的各段长度，不为显示时长解码整场录音。
+pub(crate) fn recording_ms(dir: &Path, transcript: Option<&Transcript>) -> Option<u64> {
+    if let Some(path) = find_audio(dir) {
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
+            let seconds = crate::audio::GrowingWav::new(path).seconds();
+            if seconds > 0.0 { return Some((seconds * 1000.0) as u64); }
+        }
+        // 老转写可能只记下最后一段，合并时的采样数更可靠。
+        if let Some(ms) = merged_ms(dir) { return Some(ms); }
+    }
+    transcript.map(|tr| tr.duration_ms)
+}
+
+fn merged_ms(dir: &Path) -> Option<u64> {
+    let meta: Value = serde_json::from_slice(&std::fs::read(dir.join(META)).ok()?).ok()?;
+    let last = meta["merged_from"].as_array()?.last()?;
+    last["start_ms"].as_u64()?.checked_add(last["duration_ms"].as_u64()?).filter(|&ms| ms > 0)
+}
+
 pub fn summary(dir: &Path) -> Summary {
     let name = dir
         .file_name()
@@ -492,10 +555,7 @@ pub fn summary(dir: &Path) -> Summary {
         summary: one_liner(&crate::terms::strip(&minutes)),
         has_minutes: !minutes.is_empty(),
         has_transcript: tr.is_some(),
-        duration: tr
-            .as_ref()
-            .map(|t| fmt_ts(t.duration_ms))
-            .unwrap_or_default(),
+        duration: recording_ms(dir, tr.as_ref()).map(fmt_ts).unwrap_or_default(),
         speakers: tr
             .as_ref()
             .map(|t| {
@@ -565,6 +625,44 @@ pub use crate::platform::free_bytes;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_save_rolls_back_markdown_when_json_cannot_be_replaced() {
+        let dir = std::env::temp_dir().join(format!("tingo-transcript-{}", uuid::Uuid::new_v4()));
+        let json = dir.join(TRANSCRIPT_JSON);
+        let md = dir.join(TRANSCRIPT_MD);
+        // 目标是目录，保证第二次 rename 失败，即使测试进程有写权限。
+        std::fs::create_dir_all(&json).unwrap();
+        std::fs::write(json.join("keep"), b"untouched").unwrap();
+        for previous in [None, Some("原转写")] {
+            if let Some(old) = previous { std::fs::write(&md, old).unwrap(); }
+            assert!(save_transcript(&Transcript::default(), &dir).is_err());
+            assert_eq!(std::fs::read_to_string(&md).ok().as_deref(), previous);
+            assert_eq!(std::fs::read(json.join("keep")).unwrap(), b"untouched");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1 + usize::from(previous.is_some()));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn duration_prefers_full_recording_over_transcript_of_last_part() {
+        let dir = std::env::temp_dir().join(format!("tingo-duration-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = Transcript { duration_ms: 5_400_000, ..Default::default() };
+        save_transcript(&part, &dir).unwrap();
+        assert_eq!(summary(&dir).duration, "1:30:00");
+        std::fs::write(dir.join(AUDIO), b"m4a").unwrap();
+        std::fs::write(dir.join(META), r#"{"merged_from":[{"start_ms":0,"duration_ms":7200000},{"start_ms":7200000,"duration_ms":5400000}]}"#).unwrap();
+        assert_eq!(summary(&dir).duration, "3:30:00");
+        std::fs::remove_file(dir.join(AUDIO)).unwrap();
+        std::fs::remove_file(dir.join(META)).unwrap();
+        let wav = dir.join("录音.wav");
+        crate::record::write_wav16(&wav, &[]).unwrap();
+        // 稀疏文件模拟恢复出来的 WAV，文件头还没回填长度。
+        std::fs::OpenOptions::new().write(true).open(&wav).unwrap().set_len(44 + 12_600 * 32_000).unwrap();
+        assert_eq!(summary(&dir).duration, "3:30:00");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn trash_restore_preserves_collision_and_rejects_escape() {

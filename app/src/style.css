@@ -727,6 +727,8 @@ a.tag-chip.sm:hover { color: var(--blue); }
 .menu-wrap { position: relative; display: inline-flex; }
 #aExport > svg:last-child { width: 12px; height: 12px; transform: rotate(90deg); margin-left: 2px; color: var(--muted); }
 .menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; width: 236px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-pop); padding: 6px; display: grid; gap: 2px; }
+/* 导出排在操作栏最左边，标题换行后，向左展开会被内容区的滚动边界裁掉。 */
+#exportMenu { left: 0; right: auto; }
 .menu[hidden] { display: none; }
 .menu button { display: flex; align-items: center; gap: 10px; text-align: left; border: none; background: none; padding: 8px 10px; border-radius: 10px; color: var(--text); }
 .menu button:hover { background: var(--hover); }
@@ -768,8 +770,23 @@ a.tag-chip.sm:hover { color: var(--blue); }
 .turn:hover { background: #fafbfd; }
 .turn.playing { background: #f3f6ff; }
 .turn .av { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-weight: 600; font-size: 13px; }
-.turn .who { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; margin-bottom: 2px; }
+.turn .who { display: flex; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; gap: 8px; font-size: 13px; font-weight: 500; margin-bottom: 2px; }
 .turn .who .ts { margin: 0; }
+.clip-edit { margin-left: auto; border: 0; border-radius: 6px; background: none; color: var(--muted); font-size: 12px; padding: 3px 6px; }
+.clip-edit:hover, .clip-edit:focus-visible { color: var(--blue); background: var(--blue-soft); }
+.speaker-clips { max-height: 32dvh; overflow-y: auto; border: 1px solid var(--line); border-radius: 12px; }
+.speaker-clip { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: center; gap: 9px; padding: 8px 10px; }
+.speaker-clip + .speaker-clip { border-top: 1px solid var(--line); }
+.speaker-clip:has(input:checked) { background: #f5f8ff; }
+.speaker-clip label, .clip-choice { cursor: pointer; padding-block: 6px; }
+.speaker-clip .ts { height: 30px; display: flex; align-items: center; gap: 4px; margin: 0; padding: 6px; }
+.speaker-clip svg { width: 15px; height: 15px; }
+.speaker-clip input, .clip-choice input { width: 17px; height: 17px; margin: 0; accent-color: var(--blue); }
+.clip-choice { display: flex; align-items: center; gap: 9px; font-size: 13px; }
+.clip-choice input { flex: none; }
+.clip-target { display: grid; gap: 6px; margin-block: 16px 8px; }
+.clip-target select { min-width: 0; }
+.clip-note { display: block; margin-top: 10px; color: var(--muted); }
 .turn .text { font-size: 15px; line-height: 1.8; color: #1d1d1f; }
 /* 同一个人接着说的段落：不重复头像和名字，和上一段挨近一点 */
 .turn.cont { padding-top: 2px; }
@@ -1490,7 +1507,8 @@ a.storage-row:hover, a.storage-row:active, a.storage-row.is-pressed, .storage-ac
 .rec-page.paused .rec-state { color: var(--amber); }
 .rec-page.paused .rec-state .live-dot { background: var(--amber); box-shadow: none; animation: none; }
 .rec-bar { flex-wrap: wrap; }
-.rec-tabs-row { flex-basis: 100%; display: flex; }
+.rec-tabs-row { flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
+.rec-close-hint { color: var(--muted); font-size: 12px; }
 .ios .rec-tabs-row { grid-column: 1 / -1; }
 .rec-tabs { margin: 0; }
 .rec-line.flash { animation: rec-flash 1.6s ease-out; }
@@ -1567,7 +1585,6 @@ a.storage-row:hover, a.storage-row:active, a.storage-row.is-pressed, .storage-ac
   .page-head .search { flex: 1 1 100%; }
   /* 详情：操作按钮换到标题下面一行，从左排 */
   .detail-actions { flex-basis: 100%; justify-content: flex-start; padding-top: 0; }
-  #exportMenu { left: 0; right: auto; }
   .rec-meters { display: none; }
 }
 
